@@ -93,6 +93,7 @@ pub struct RenderConfig {
     pub hysteresis: f32,
     pub max_steps: u32,
     pub max_dist: f32,
+    pub reproject: bool,
 }
 
 impl Default for RenderConfig {
@@ -107,6 +108,7 @@ impl Default for RenderConfig {
             hysteresis: 0.08,
             max_steps: 96,
             max_dist: 72.0,
+            reproject: true,
         }
     }
 }
@@ -224,6 +226,9 @@ impl SceneSpec {
         }
         if let Some(lp) = overrides.loop_flag {
             self.render.looping = lp;
+        }
+        if let Some(reproj) = overrides.reproject {
+            self.render.reproject = reproj;
         }
         self.validate()
     }
@@ -654,8 +659,8 @@ impl<'a> Cursor<'a> {
     fn next_bool(&mut self, ctx: &str) -> Result<bool> {
         let tok = self.next_ident(ctx)?;
         match tok.text.as_str() {
-            "true" | "1" | "yes" => Ok(true),
-            "false" | "0" | "no" => Ok(false),
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
             other => Err(Error::Parse {
                 line: tok.line,
                 message: format!("invalid bool '{other}' for {ctx}"),
@@ -933,6 +938,7 @@ fn parse_render_block(
             "hysteresis" => r.hysteresis = cur.next_f32("render.hysteresis")?,
             "max_steps" => r.max_steps = cur.next_u32("render.max_steps")?,
             "max_dist" => r.max_dist = cur.next_f32("render.max_dist")?,
+            "reproject" => r.reproject = cur.next_bool("render.reproject")?,
             "fov" => *fov_out = Some(cur.next_f32("render.fov")?),
             other => {
                 return Err(Error::Parse {
@@ -1234,6 +1240,7 @@ mod tests {
             height: Some(144),
             fps: Some(60),
             loop_flag: Some(false),
+            reproject: None,
             threads: Some(2),
         })
         .expect("valid override");

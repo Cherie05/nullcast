@@ -7,18 +7,20 @@ use crate::dsl::{
     validate_output_path, SceneSpec, MAX_FPS, MAX_FRAMES, MAX_HEIGHT, MAX_PIXELS, MAX_WIDTH,
     MIN_HEIGHT, MIN_WIDTH,
 };
-use crate::quantize::quantize_tile_swar;
-use crate::render::{render_packed_frame_with, TILE_W};
-use crate::{Error, Result};
+use crate::render::{render_temporal_frame, TemporalState, TILE_W};
+use crate::{CodecVersion, Error, Result};
 
 pub const BVID_MAGIC: &[u8; 4] = b"BVID";
 pub const BVIX_MAGIC: &[u8; 4] = b"BVIX";
 pub const BVID_VERSION: u16 = 1;
+pub const BVID_VERSION_V2: u16 = 2;
 pub const BVID_HEADER_SIZE: usize = 32;
 pub const DEFAULT_KEYFRAME_INTERVAL: u32 = 60;
 
 const PACKET_I: u8 = 0x01;
 const PACKET_P: u8 = 0x02;
+const PACKET_RAW: u8 = 0x03;
+const PACKET_P_V2: u8 = 0x04;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BvidHeader {
@@ -34,8 +36,15 @@ pub struct BvidHeader {
 
 impl BvidHeader {
     pub fn from_scene(spec: &SceneSpec) -> Self {
+        Self::from_scene_with_codec(spec, CodecVersion::V2)
+    }
+
+    pub fn from_scene_with_codec(spec: &SceneSpec, codec: CodecVersion) -> Self {
         Self {
-            version: BVID_VERSION,
+            version: match codec {
+                CodecVersion::V1 => BVID_VERSION,
+                CodecVersion::V2 => BVID_VERSION_V2,
+            },
             flags: u16::from(spec.render.looping),
             width: spec.render.width,
             height: spec.render.height,
@@ -44,6 +53,22 @@ impl BvidHeader {
             keyframe_interval: DEFAULT_KEYFRAME_INTERVAL,
             reserved: 0,
         }
+    }
+
+    pub fn tiles_x(&self) -> usize {
+        (self.width as usize) / 8
+    }
+
+    pub fn tiles_y(&self) -> usize {
+        (self.height as usize).div_ceil(8)
+    }
+
+    pub fn tile_mask_bytes(&self) -> usize {
+        (self.tiles_x() * self.tiles_y()).div_ceil(8)
+    }
+
+    pub fn max_v2_raw_bytes(&self) -> usize {
+        self.tile_mask_bytes() + self.tiles_x() * self.tiles_y() * 8
     }
 
     pub fn looping(&self) -> bool {
@@ -63,7 +88,7 @@ impl BvidHeader {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.version != BVID_VERSION {
+        if self.version != BVID_VERSION && self.version != BVID_VERSION_V2 {
             return Err(Error::Codec(format!(
                 "unsupported .bvid version {}",
                 self.version
@@ -195,10 +220,9 @@ pub fn compress_rle(src: &[u8], dst: &mut Vec<u8>) {
     }
 }
 
-/// Bounds-checked adaptive RLE decoder. Ensures exact expected output byte count.
-pub fn decompress_rle(src: &[u8], expected_len: usize, dst: &mut Vec<u8>) -> Result<()> {
+/// Bounds-checked adaptive RLE decoder returning exact `dst.len() <= max_len`.
+pub fn decompress_rle_bounded(src: &[u8], max_len: usize, dst: &mut Vec<u8>) -> Result<()> {
     dst.clear();
-    dst.reserve(expected_len.saturating_sub(dst.capacity()));
     let mut i = 0usize;
 
     while i < src.len() {
@@ -206,7 +230,7 @@ pub fn decompress_rle(src: &[u8], expected_len: usize, dst: &mut Vec<u8>) -> Res
         i += 1;
         if tag < 0x80 {
             let count = (tag as usize) + 1;
-            if dst.len() + count > expected_len {
+            if dst.len().saturating_add(count) > max_len {
                 return Err(Error::Codec("RLE zero-run overflowed frame buffer".into()));
             }
             dst.resize(dst.len() + count, 0);
@@ -217,16 +241,16 @@ pub fn decompress_rle(src: &[u8], expected_len: usize, dst: &mut Vec<u8>) -> Res
             }
             let val = src[i];
             i += 1;
-            if dst.len() + count > expected_len {
+            if dst.len().saturating_add(count) > max_len {
                 return Err(Error::Codec("RLE repeat overflowed frame buffer".into()));
             }
             dst.resize(dst.len() + count, val);
         } else {
             let count = ((tag & 0x3F) as usize) + 1;
-            if i + count > src.len() {
+            if i.saturating_add(count) > src.len() {
                 return Err(Error::Codec("truncated RLE literal packet".into()));
             }
-            if dst.len() + count > expected_len {
+            if dst.len().saturating_add(count) > max_len {
                 return Err(Error::Codec("RLE literal overflowed frame buffer".into()));
             }
             dst.extend_from_slice(&src[i..i + count]);
@@ -234,6 +258,12 @@ pub fn decompress_rle(src: &[u8], expected_len: usize, dst: &mut Vec<u8>) -> Res
         }
     }
 
+    Ok(())
+}
+
+/// Bounds-checked adaptive RLE decoder. Ensures exact expected output byte count.
+pub fn decompress_rle(src: &[u8], expected_len: usize, dst: &mut Vec<u8>) -> Result<()> {
+    decompress_rle_bounded(src, expected_len, dst)?;
     if dst.len() != expected_len {
         return Err(Error::Codec(format!(
             "decoded RLE length {} != expected {}",
@@ -244,12 +274,14 @@ pub fn decompress_rle(src: &[u8], expected_len: usize, dst: &mut Vec<u8>) -> Res
     Ok(())
 }
 
-/// Streaming O(1)-RAM `.bvid` writer.
+/// Streaming O(1)-RAM `.bvid` writer (supports v1 and v2 8x8 tile-mask encoding).
 pub struct BvidWriter<W: Write> {
     writer: BufWriter<W>,
     header: BvidHeader,
     raw_buf: Vec<u8>,
+    v2_buf: Vec<u8>,
     comp_buf: Vec<u8>,
+    alt_comp_buf: Vec<u8>,
     seek_table: Vec<SeekEntry>,
     bytes_written: u64,
     keyframe_count: u32,
@@ -271,13 +303,24 @@ impl<W: Write> BvidWriter<W> {
     pub fn new(inner: W, header: BvidHeader) -> Result<Self> {
         header.validate()?;
         let raw_len = header.raw_frame_bytes();
+        let v2_cap = if header.version == BVID_VERSION_V2 {
+            header.max_v2_raw_bytes()
+        } else {
+            0
+        };
         let mut writer = BufWriter::new(inner);
         writer.write_all(&header.to_bytes())?;
         Ok(Self {
             writer,
             header,
             raw_buf: vec![0u8; raw_len],
-            comp_buf: Vec::with_capacity(raw_len + 64),
+            v2_buf: Vec::with_capacity(v2_cap),
+            comp_buf: Vec::with_capacity(raw_len.max(v2_cap) + 64),
+            alt_comp_buf: Vec::with_capacity(if header.version == BVID_VERSION_V2 {
+                raw_len + 64
+            } else {
+                0
+            }),
             seek_table: Vec::with_capacity(
                 (header.frame_count / header.keyframe_interval.max(1)) as usize + 1,
             ),
@@ -287,6 +330,45 @@ impl<W: Write> BvidWriter<W> {
         })
     }
 
+    fn write_packet(&mut self, pkt_type: u8, payload: &[u8]) -> Result<()> {
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| Error::Codec("compressed packet exceeds u32".into()))?;
+        self.writer.write_all(&[pkt_type])?;
+        self.writer.write_all(&payload_len.to_le_bytes())?;
+        self.writer.write_all(payload)?;
+        self.bytes_written += 5 + (payload_len as u64);
+        Ok(())
+    }
+
+    fn encode_keyframe_bytes(&mut self, curr: &[u64]) {
+        for (i, &w) in curr.iter().enumerate() {
+            self.raw_buf[i * 8..(i + 1) * 8].copy_from_slice(&w.to_be_bytes());
+        }
+    }
+
+    fn write_keyframe_or_raw(&mut self, frame_idx: u32, curr: &[u64], record_seek: bool) -> Result<()> {
+        if record_seek {
+            self.seek_table.push(SeekEntry {
+                frame_index: frame_idx,
+                byte_offset: self.bytes_written,
+            });
+            self.keyframe_count += 1;
+        }
+        self.encode_keyframe_bytes(curr);
+        compress_rle(&self.raw_buf, &mut self.comp_buf);
+        if self.header.version == BVID_VERSION_V2 && self.comp_buf.len() >= self.raw_buf.len() {
+            let payload = std::mem::take(&mut self.raw_buf);
+            let res = self.write_packet(PACKET_RAW, &payload);
+            self.raw_buf = payload;
+            res
+        } else {
+            let payload = std::mem::take(&mut self.comp_buf);
+            let res = self.write_packet(PACKET_I, &payload);
+            self.comp_buf = payload;
+            res
+        }
+    }
+
     pub fn write_frame(&mut self, frame_idx: u32, curr: &[u64], prev: &[u64]) -> Result<()> {
         let words = self.header.frame_words();
         if curr.len() != words || prev.len() != words {
@@ -294,33 +376,86 @@ impl<W: Write> BvidWriter<W> {
         }
 
         let is_key = frame_idx.is_multiple_of(self.header.keyframe_interval);
-        let pkt_type = if is_key { PACKET_I } else { PACKET_P };
-
         if is_key {
-            self.seek_table.push(SeekEntry {
-                frame_index: frame_idx,
-                byte_offset: self.bytes_written,
-            });
-            self.keyframe_count += 1;
-            for (i, &w) in curr.iter().enumerate() {
-                self.raw_buf[i * 8..(i + 1) * 8].copy_from_slice(&w.to_be_bytes());
-            }
-        } else {
-            self.delta_count += 1;
+            return self.write_keyframe_or_raw(frame_idx, curr, true);
+        }
+
+        self.delta_count += 1;
+
+        if self.header.version == BVID_VERSION {
             for (i, (&cw, &pw)) in curr.iter().zip(prev.iter()).enumerate() {
                 self.raw_buf[i * 8..(i + 1) * 8].copy_from_slice(&(cw ^ pw).to_be_bytes());
             }
+            compress_rle(&self.raw_buf, &mut self.comp_buf);
+            let payload = std::mem::take(&mut self.comp_buf);
+            let res = self.write_packet(PACKET_P, &payload);
+            self.comp_buf = payload;
+            return res;
         }
 
-        compress_rle(&self.raw_buf, &mut self.comp_buf);
-        let payload_len = u32::try_from(self.comp_buf.len())
-            .map_err(|_| Error::Codec("compressed packet exceeds u32".into()))?;
+        // v2: evaluate both v1 scanline XOR-delta RLE (alt_comp_buf) and v2 8x8 tile-mask + RLE
+        // (comp_buf), plus keyframe/raw fallback, emitting the strictly smallest representation.
+        for (i, (&cw, &pw)) in curr.iter().zip(prev.iter()).enumerate() {
+            self.raw_buf[i * 8..(i + 1) * 8].copy_from_slice(&(cw ^ pw).to_be_bytes());
+        }
+        compress_rle(&self.raw_buf, &mut self.alt_comp_buf);
 
-        self.writer.write_all(&[pkt_type])?;
-        self.writer.write_all(&payload_len.to_le_bytes())?;
-        self.writer.write_all(&self.comp_buf)?;
-        self.bytes_written += 5 + (payload_len as u64);
-        Ok(())
+        let stride_words = self.header.stride_words();
+        let tiles_x = self.header.tiles_x();
+        let tiles_y = self.header.tiles_y();
+        let mask_bytes = self.header.tile_mask_bytes();
+        let height = self.header.height as usize;
+
+        self.v2_buf.clear();
+        self.v2_buf.resize(mask_bytes, 0);
+
+        for ty8 in 0..tiles_y {
+            let y0 = ty8 * 8;
+            let tile_rows = (height - y0).min(8);
+            for tx8 in 0..tiles_x {
+                let word_col = tx8 / 8;
+                let byte_in_word = tx8 % 8;
+                let shift = 56 - byte_in_word * 8;
+
+                let mut changed = false;
+                let mut tile_xor = [0u8; 8];
+                for (dy, slot) in tile_xor.iter_mut().enumerate().take(tile_rows) {
+                    let idx = (y0 + dy) * stride_words + word_col;
+                    let b = (((curr[idx] ^ prev[idx]) >> shift) & 0xFF) as u8;
+                    *slot = b;
+                    if b != 0 {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let tile_idx = ty8 * tiles_x + tx8;
+                    self.v2_buf[tile_idx >> 3] |= 1u8 << (tile_idx & 7);
+                    self.v2_buf.extend_from_slice(&tile_xor);
+                }
+            }
+        }
+
+        compress_rle(&self.v2_buf, &mut self.comp_buf);
+        let use_v2 = self.comp_buf.len() <= self.alt_comp_buf.len();
+        let best_delta_len = if use_v2 {
+            self.comp_buf.len()
+        } else {
+            self.alt_comp_buf.len()
+        };
+
+        if best_delta_len >= self.raw_buf.len() {
+            self.write_keyframe_or_raw(frame_idx, curr, false)
+        } else if use_v2 {
+            let payload = std::mem::take(&mut self.comp_buf);
+            let res = self.write_packet(PACKET_P_V2, &payload);
+            self.comp_buf = payload;
+            res
+        } else {
+            let payload = std::mem::take(&mut self.alt_comp_buf);
+            let res = self.write_packet(PACKET_P, &payload);
+            self.alt_comp_buf = payload;
+            res
+        }
     }
 
     pub fn finish(mut self) -> Result<BvidStats> {
@@ -440,7 +575,10 @@ impl BvidReader {
         let pkt_type = pkt_hdr[0];
         let payload_len = u32::from_le_bytes([pkt_hdr[1], pkt_hdr[2], pkt_hdr[3], pkt_hdr[4]]) as usize;
         let raw_len = self.header.raw_frame_bytes();
-        let max_payload = raw_len.saturating_mul(2).saturating_add(1024);
+        let max_payload = raw_len
+            .max(self.header.max_v2_raw_bytes())
+            .saturating_mul(2)
+            .saturating_add(1024);
         if payload_len > max_payload {
             return Err(Error::Codec(format!(
                 "packet payload_len {} exceeds max {}",
@@ -450,22 +588,94 @@ impl BvidReader {
 
         self.comp_buf.resize(payload_len, 0);
         self.reader.read_exact(&mut self.comp_buf)?;
-        decompress_rle(&self.comp_buf, raw_len, &mut self.raw_buf)?;
 
         match pkt_type {
             PACKET_I => {
-                for i in 0..words {
+                decompress_rle(&self.comp_buf, raw_len, &mut self.raw_buf)?;
+                for (i, slot) in curr.iter_mut().enumerate() {
                     let bytes: [u8; 8] = self.raw_buf[i * 8..(i + 1) * 8].try_into().unwrap();
-                    curr[i] = u64::from_be_bytes(bytes);
+                    *slot = u64::from_be_bytes(bytes);
+                }
+            }
+            PACKET_RAW => {
+                if payload_len != raw_len {
+                    return Err(Error::Codec(format!(
+                        "raw packet length {} != expected {}",
+                        payload_len, raw_len
+                    )));
+                }
+                for (i, slot) in curr.iter_mut().enumerate() {
+                    let bytes: [u8; 8] = self.comp_buf[i * 8..(i + 1) * 8].try_into().unwrap();
+                    *slot = u64::from_be_bytes(bytes);
                 }
             }
             PACKET_P => {
                 if self.next_frame_idx == 0 {
                     return Err(Error::Codec("frame 0 cannot be a delta packet".into()));
                 }
+                decompress_rle(&self.comp_buf, raw_len, &mut self.raw_buf)?;
                 for i in 0..words {
                     let bytes: [u8; 8] = self.raw_buf[i * 8..(i + 1) * 8].try_into().unwrap();
                     curr[i] = prev[i] ^ u64::from_be_bytes(bytes);
+                }
+            }
+            PACKET_P_V2 => {
+                if self.next_frame_idx == 0 {
+                    return Err(Error::Codec("frame 0 cannot be a v2 delta packet".into()));
+                }
+                let max_v2 = self.header.max_v2_raw_bytes();
+                decompress_rle_bounded(&self.comp_buf, max_v2, &mut self.raw_buf)?;
+                let mask_bytes = self.header.tile_mask_bytes();
+                if self.raw_buf.len() < mask_bytes {
+                    return Err(Error::Codec("truncated v2 tile mask".into()));
+                }
+                let tiles_x = self.header.tiles_x();
+                let tiles_y = self.header.tiles_y();
+                let num_tiles = tiles_x * tiles_y;
+                let stride_words = self.header.stride_words();
+                let height = self.header.height as usize;
+
+                let mut changed_count = 0usize;
+                for tile_idx in 0..num_tiles {
+                    if ((self.raw_buf[tile_idx >> 3] >> (tile_idx & 7)) & 1) != 0 {
+                        changed_count += 1;
+                    }
+                }
+                // Check unused trailing mask bits are zero
+                for extra_bit in num_tiles..(mask_bytes * 8) {
+                    if ((self.raw_buf[extra_bit >> 3] >> (extra_bit & 7)) & 1) != 0 {
+                        return Err(Error::Codec("corrupt trailing bits in v2 tile mask".into()));
+                    }
+                }
+                let expected_v2_len = mask_bytes
+                    .checked_add(changed_count.saturating_mul(8))
+                    .ok_or_else(|| Error::Codec("v2 tile size overflow".into()))?;
+                if self.raw_buf.len() != expected_v2_len {
+                    return Err(Error::Codec(format!(
+                        "v2 delta payload len {} != expected {}",
+                        self.raw_buf.len(),
+                        expected_v2_len
+                    )));
+                }
+
+                curr.copy_from_slice(prev);
+                let mut delta_off = mask_bytes;
+                for tile_idx in 0..num_tiles {
+                    if ((self.raw_buf[tile_idx >> 3] >> (tile_idx & 7)) & 1) == 0 {
+                        continue;
+                    }
+                    let ty8 = tile_idx / tiles_x;
+                    let tx8 = tile_idx % tiles_x;
+                    let y0 = ty8 * 8;
+                    let tile_rows = (height - y0).min(8);
+                    let word_col = tx8 / 8;
+                    let byte_in_word = tx8 % 8;
+                    let shift = 56 - byte_in_word * 8;
+                    for dy in 0..tile_rows {
+                        let xor_byte = self.raw_buf[delta_off + dy] as u64;
+                        curr[(y0 + dy) * stride_words + word_col] ^= xor_byte << shift;
+                    }
+                    delta_off += 8;
                 }
             }
             other => {
@@ -516,40 +726,26 @@ impl BvidReader {
 
 /// Stream-render and encode a `.bscene` directly to `.bvid` in O(1) memory (< 32 MB RSS).
 pub fn bake_scene_to_bvid(spec: &SceneSpec, out_path: &Path, threads: usize) -> Result<BvidStats> {
+    bake_scene_to_bvid_with(spec, out_path, threads, CodecVersion::V2)
+}
+
+/// Stream-render and encode a `.bscene` with explicit `.bvid` codec version (`V1` or `V2`).
+pub fn bake_scene_to_bvid_with(
+    spec: &SceneSpec,
+    out_path: &Path,
+    threads: usize,
+    codec: CodecVersion,
+) -> Result<BvidStats> {
     spec.validate()?;
-    let header = BvidHeader::from_scene(spec);
-    let words = header.frame_words();
+    let header = BvidHeader::from_scene_with_codec(spec, codec);
     let accel = SceneAccel::compile(spec);
     let mut writer = BvidWriter::create(out_path, header)?;
-
-    let mut prev = vec![0u64; words];
-    let mut curr = vec![0u64; words];
+    let mut state = TemporalState::new(spec.render.width, spec.render.height);
 
     for frame in 0..header.frame_count {
-        let has_prev = frame > 0;
-        render_packed_frame_with(
-            spec,
-            &accel,
-            frame,
-            threads,
-            &prev,
-            &mut curr,
-            |s, tx, y0, rows, stride_words, tile_luma, p_band, c_band| {
-                quantize_tile_swar(
-                    s,
-                    tx,
-                    y0,
-                    rows,
-                    stride_words,
-                    tile_luma,
-                    p_band,
-                    c_band,
-                    has_prev,
-                );
-            },
-        );
-        writer.write_frame(frame, &curr, &prev)?;
-        std::mem::swap(&mut prev, &mut curr);
+        let cam = render_temporal_frame(spec, &accel, frame, threads, &mut state);
+        writer.write_frame(frame, &state.curr_bits, &state.prev_bits)?;
+        state.advance(cam);
     }
 
     writer.finish()
@@ -959,6 +1155,51 @@ mod tests {
         let h1 = sha256_file(&p1).unwrap();
         let h4 = sha256_file(&p4).unwrap();
         assert_eq!(h1, h4, "determinism mismatch: -t 1 ({h1}) != -t 4 ({h4})");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_codec_roundtrip_and_v1_backward_compat_across_all_canonical_scenes() {
+        use crate::dsl::load_scene_file;
+        use crate::CliOverrides;
+
+        let dir = scoped_tmp_dir("v1_v2_roundtrip");
+        let scenes = [
+            "scenes/forest_walk_30s.bscene",
+            "scenes/loop_rain_4s.bscene",
+            "scenes/loop_tunnel_4s.bscene",
+            "scenes/monolith_orbit_10s.bscene",
+        ];
+
+        for (idx, scene_path) in scenes.iter().enumerate() {
+            let mut spec = load_scene_file(Path::new(scene_path)).unwrap();
+            // Shorten duration to 0.5s (= 15 frames) for fast unit verification across all 4 scenes.
+            spec.render.duration = 0.5;
+            spec.apply_overrides(&CliOverrides::default()).unwrap();
+
+            let p_v1 = dir.join(format!("s{idx}_v1.bvid"));
+            let p_v2 = dir.join(format!("s{idx}_v2.bvid"));
+            let s1 = bake_scene_to_bvid_with(&spec, &p_v1, 2, CodecVersion::V1).unwrap();
+            let s2 = bake_scene_to_bvid_with(&spec, &p_v2, 2, CodecVersion::V2).unwrap();
+            assert!(s1.total_bytes > 32 && s2.total_bytes > 32);
+
+            let mut r1 = BvidReader::open(&p_v1).unwrap();
+            let mut r2 = BvidReader::open(&p_v2).unwrap();
+            assert_eq!(r1.header.version, 1);
+            assert_eq!(r2.header.version, 2);
+
+            let words = r1.header.frame_words();
+            let (mut c1, mut pv1) = (vec![0u64; words], vec![0u64; words]);
+            let (mut c2, mut pv2) = (vec![0u64; words], vec![0u64; words]);
+            for f in 0..r1.header.frame_count {
+                assert_eq!(r1.next_frame(&mut c1, &pv1).unwrap(), Some(f));
+                assert_eq!(r2.next_frame(&mut c2, &pv2).unwrap(), Some(f));
+                assert_eq!(c1, c2, "v1 vs v2 decoded frame {f} mismatch on {scene_path}");
+                pv1.copy_from_slice(&c1);
+                pv2.copy_from_slice(&c2);
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

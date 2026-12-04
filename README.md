@@ -31,12 +31,14 @@
 ## Core Architecture
 
 - **Tile-Streaming Analytic SDF Kernel (`src/sdf.rs`, `src/accel.rs`, `src/render.rs`):** Renders `64×32` cache-resident tiles via work-stealing `std::thread::scope` threads, over-relaxed sphere tracing (`omega = 1.2` with safe step-back fallback), pixel-cone termination, soft penumbra shadows, and 3-tap AO. Bounded primitives use a contiguous pre-order flat BVH (`left = parent + 1`), while infinite `forest`, `tunnel`, `rain`, and `monolith` biomes use seam-free `3×3` cell-hashed domain repetition.
-- **Temporal Blue-Noise Quantizer (`src/quantize.rs`):** Combines an embedded `64×64` toroidal void-and-cluster blue-noise rank matrix (`4×4` Bayer optional) with a branchless temporal hysteresis deadband and MSB-first SWAR `u64` bit-packing.
-- **Streaming `.bvid` Codec (`src/codec.rs`):** O(1)-RAM encoder/decoder keeping only a 2-frame `prev`/`curr` packed bit-buffer (`Vec<u64>`), encoding periodic `I`-frames (`interval = 60`) and XOR-delta `P`-frames with adaptive zero-skip RLE and a `BVIX` trailing seek table. Includes pure-Rust FIPS 180-4 SHA-256 and Netpbm `P1`/`P4` `.pbm` diagnostics.
-- **Synchronized Terminal Presenter (`src/present.rs`):** Reuses a single pre-allocated byte buffer wrapped in **DEC Mode 2026** (`\x1b[?2026h` ... `\x1b[?2026l`), skips unchanged terminal rows via dirty-row XOR diffing, restores terminal state via RAII `Drop` and panic hooks, and outputs:
+- **3D Motion-Reprojected Blue-Noise Quantizer (`src/quantize.rs`):** Combines an embedded `64×64` toroidal void-and-cluster blue-noise rank matrix (`4×4` Bayer optional) with 3D world-space depth reprojection, disocclusion fallbacks, branchless temporal hysteresis, and MSB-first SWAR `u64` bit-packing.
+- **Streaming `.bvid` v1/v2 Codec (`src/codec.rs`):** O(1)-RAM encoder/decoder keeping only a 2-frame `prev`/`curr` packed bit-buffer (`Vec<u64>`), adaptively picking the smallest packet among `8×8` tile-mask `P`-v2, scanline XOR-delta `P`-v1, intra `I`, and uncompressed `RAW` frames, with a `BVIX` trailing seek table. Includes pure-Rust FIPS 180-4 SHA-256 and Netpbm `P1`/`P4` `.pbm` diagnostics.
+- **Synchronized Terminal Presenter (`src/present.rs`):** Reuses a single pre-allocated byte buffer with multiplexer-aware **DEC Mode 2026** (`--sync auto|on|off`), skips unchanged terminal rows via dirty-row XOR diffing, restores terminal state via RAII `Drop` and panic hooks (including Kitty graphic cleanup), and outputs:
   - `bin`: bright `1` / dim `0` glyphs
   - `braille`: `2×4` Unicode Braille (`U+2800..U+28FF`, 8× effective density)
   - `half`: `1×2` half-blocks (` `, `▀`, `▄`, `█`)
+  - `sixel`: VT340/XTerm 2-color monochrome DCS Sixel with 6-row RLE bands
+  - `kitty`: chunked Base64 Kitty graphics APC (`f=24`, `a=T`, `i=1`)
 - **Offline Scene & Camera Studio ([`tools/studio.html`](tools/studio.html)):** Single-file, zero-dependency light-themed visual `.bscene` editor and XZ/ZY trajectory previewer.
 
 ---
@@ -89,10 +91,10 @@ Build with the cgroup-capped low-RAM wrapper (or `CARGO_BUILD_JOBS=2`):
 # Export a 1-bit animated GIF directly (zero external tools, O(1) RAM)
 ./target/release/bitframe export scenes/loop_rain_4s.bscene -o rain.gif --scale 2 --loop
 
-# Bake to streaming .bvid
+# Bake to streaming .bvid (v2 adaptive tile codec default, or --codec v1)
 ./target/release/bitframe bake scenes/forest_walk_30s.bscene -o forest.bvid
 
-# Stream playback from disk in O(1) memory (Space pause, ,/. step, m mode, [/] speed, s snapshot)
+# Stream playback in bin/braille/half/sixel/kitty (--sync auto skips DEC 2026 inside tmux/screen/zellij)
 ./target/release/bitframe play forest.bvid --mode bin --loop
 
 # Export diagnostic 1-bit .pbm passes (depth.pbm, luma.pbm, dither.pbm)
@@ -108,16 +110,16 @@ See [COMMANDS.md](COMMANDS.md) for all flags, interactive key bindings, and mult
 
 ## Measured Benchmarks & Determinism
 
-Measured with `./bench.sh` (release build, `CARGO_BUILD_JOBS=2`, zero external crates):
+Measured with `./bench.sh` (release build, `./scripts/safe-cargo.sh`, zero external crates):
 
-| Scene | Resolution | Frames | Live Rate | Bake (`-t 4`) | `.bvid` Size | `-t 1 == -t 4` SHA-256 |
+| Scene | Resolution | Frames | Live Rate | Bake (`-t 4`) | `.bvid` v2 Size | `-t 1 == -t 4` SHA-256 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `scenes/forest_walk_30s.bscene` | `128×36` | `900 @ 30fps` | `146.3 fps` (`6.83 ms/f`) | `5.80 s` | `119,165 B` (`4.35×`) | Match |
-| `scenes/loop_rain_4s.bscene` | `128×36` | `120 @ 30fps` | `97.0 fps` (`10.30 ms/f`) | `1.22 s` | `11,110 B` (`6.22×`) | Match |
-| `scenes/loop_tunnel_4s.bscene` | `128×36` | `120 @ 30fps` | `632.4 fps` (`1.58 ms/f`) | `0.19 s` | `21,499 B` (`3.22×`) | Match |
-| `scenes/monolith_orbit_10s.bscene` | `128×36` | `300 @ 30fps` | `138.4 fps` (`7.22 ms/f`) | `2.05 s` | `17,529 B` (`9.86×`) | Match |
+| `scenes/forest_walk_30s.bscene` | `128×36` | `900 @ 30fps` | `96.2 fps` (`10.39 ms/f`) | `9.04 s` | `160,370 B` (`3.23×`) | Match |
+| `scenes/loop_rain_4s.bscene` | `128×36` | `120 @ 30fps` | `54.2 fps` (`18.47 ms/f`) | `2.22 s` | `12,165 B` (`5.68×`) | Match |
+| `scenes/loop_tunnel_4s.bscene` | `128×36` | `120 @ 30fps` | `412.1 fps` (`2.43 ms/f`) | `0.29 s` | `22,905 B` (`3.02×`) | Match |
+| `scenes/monolith_orbit_10s.bscene` | `128×36` | `300 @ 30fps` | `78.8 fps` (`12.68 ms/f`) | `3.72 s` | `25,703 B` (`6.72×`) | Match |
 
-Peak RSS during 900-frame `forest_walk_30s.bscene` bakes: **~3.4 MB** (`3,504 KB` at `128×36`, `3,376 KB` at `256×144`).
+Peak RSS during 900-frame `forest_walk_30s.bscene` bakes: **~3.9–4.2 MB** (`3,944 KB` at `128×36`, `4,276 KB` at `256×144`).
 
 ---
 
@@ -132,7 +134,7 @@ See [TESTING.md](TESTING.md) for the 4-tier verification suite, or run the full 
 Or run only unit & integration tests:
 
 ```bash
-CARGO_BUILD_JOBS=2 cargo test -- --test-threads=2
+./scripts/safe-cargo.sh test -- --test-threads=2
 ```
 
 ---

@@ -6,6 +6,7 @@ use crate::dsl::{BiomeKind, CameraConfig, CameraPath, SceneSpec, TransitionKind}
 use crate::math::{
     clamp_f32, lerp_f32, loop_cos, loop_phase, loop_sin, smoothstep, CameraBasis, Vec3,
 };
+use crate::quantize::quantize_tile_reprojected;
 use crate::sdf::{AnimTime, SdfHit};
 
 pub const TILE_W: usize = 64;
@@ -544,6 +545,7 @@ pub fn render_tile(
 }
 
 type DiagBandPair<'a> = (usize, &'a mut [f32], &'a mut [f32]);
+type TemporalStrip<'a> = (usize, &'a mut [u64], &'a mut [f32]);
 type PackedTileBatch = (usize, usize, usize, [u64; TILE_H]);
 
 /// Render full luma and depth buffers for a single diagnostic frame (`inspect` / tests only).
@@ -780,6 +782,211 @@ pub fn render_packed_frame_with<F>(
     }
 }
 
+/// Reusable temporal bit-buffer + depth history for 3D motion-reprojected hysteresis.
+/// Allocates once per resolution; zero heap allocations inside frame loops.
+pub struct TemporalState {
+    pub width: u32,
+    pub height: u32,
+    pub prev_bits: Vec<u64>,
+    pub curr_bits: Vec<u64>,
+    pub prev_depth: Vec<f32>,
+    pub curr_depth: Vec<f32>,
+    pub prev_camera: Option<CameraBasis>,
+    pub has_prev: bool,
+}
+
+impl TemporalState {
+    pub fn new(width: u32, height: u32) -> Self {
+        let w = width as usize;
+        let h = height as usize;
+        let words = (w / TILE_W) * h;
+        let pixels = w * h;
+        Self {
+            width,
+            height,
+            prev_bits: vec![0u64; words],
+            curr_bits: vec![0u64; words],
+            prev_depth: vec![0.0f32; pixels],
+            curr_depth: vec![0.0f32; pixels],
+            prev_camera: None,
+            has_prev: false,
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if self.width != width || self.height != height {
+            self.width = width;
+            self.height = height;
+            let w = width as usize;
+            let h = height as usize;
+            let words = (w / TILE_W) * h;
+            let pixels = w * h;
+            self.prev_bits.resize(words, 0);
+            self.curr_bits.resize(words, 0);
+            self.prev_depth.resize(pixels, 0.0);
+            self.curr_depth.resize(pixels, 0.0);
+            self.reset();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_bits.fill(0);
+        self.prev_depth.fill(0.0);
+        self.prev_camera = None;
+        self.has_prev = false;
+    }
+
+    #[inline]
+    pub fn advance(&mut self, curr_cam: CameraBasis) {
+        std::mem::swap(&mut self.prev_bits, &mut self.curr_bits);
+        std::mem::swap(&mut self.prev_depth, &mut self.curr_depth);
+        self.prev_camera = Some(curr_cam);
+        self.has_prev = true;
+    }
+}
+
+/// Render and quantize `frame` into `state.curr_bits` & `state.curr_depth` using 3D motion
+/// reprojection when enabled (`spec.render.reproject`), without advancing `state` yet so the
+/// caller can inspect/encode `(&state.curr_bits, &state.prev_bits)` before calling `state.advance`.
+pub fn render_temporal_frame(
+    spec: &SceneSpec,
+    accel: &SceneAccel,
+    frame: u32,
+    threads: usize,
+    state: &mut TemporalState,
+) -> CameraBasis {
+    let w = spec.render.width as usize;
+    let h = spec.render.height as usize;
+    let stride_words = w / TILE_W;
+    let tile_cols = stride_words;
+    let plan = build_frame_plan(spec, frame);
+    let curr_cam = match &plan {
+        FrameRenderPlan::Single(ctx) => ctx.camera,
+        FrameRenderPlan::Dissolve { to, .. } => to.camera,
+    };
+    let prev_cam_opt = match &plan {
+        FrameRenderPlan::Single(_) => state.prev_camera,
+        // Disable cross-camera reprojection mid-dissolve to avoid ghosting across shots.
+        FrameRenderPlan::Dissolve { .. } => None,
+    };
+
+    let workers = threads.max(1);
+    let has_prev = state.has_prev;
+    let prev_bits = &state.prev_bits[..];
+    let prev_depth = &state.prev_depth[..];
+
+    if workers <= 1 {
+        let mut scratch = TileScratch::default();
+        let mut blend_scratch = TileScratch::default();
+        let mut tile_words = [0u64; TILE_H];
+        let tile_rows = h.div_ceil(TILE_H);
+        for ty in 0..tile_rows {
+            let y0 = ty * TILE_H;
+            let rows = (h - y0).min(TILE_H);
+            for tx in 0..tile_cols {
+                render_plan_tile_rows(
+                    spec,
+                    accel,
+                    &plan,
+                    tx,
+                    y0,
+                    rows,
+                    &mut scratch,
+                    &mut blend_scratch,
+                );
+                quantize_tile_reprojected(
+                    spec,
+                    &curr_cam,
+                    prev_cam_opt.as_ref(),
+                    tx,
+                    y0,
+                    rows,
+                    &scratch.luma,
+                    &scratch.depth,
+                    prev_bits,
+                    prev_depth,
+                    &mut tile_words[..rows],
+                    has_prev,
+                );
+                let x0 = tx * TILE_W;
+                for ly in 0..rows {
+                    let py = y0 + ly;
+                    state.curr_bits[py * stride_words + tx] = tile_words[ly];
+                    state.curr_depth[py * w + x0..py * w + x0 + TILE_W]
+                        .copy_from_slice(&scratch.depth[ly * TILE_W..(ly + 1) * TILE_W]);
+                }
+            }
+        }
+        return curr_cam;
+    }
+
+    let tile_rows = h.div_ceil(TILE_H);
+    let strip_h = if tile_rows < workers * 2 { 4 } else { TILE_H };
+    let strip_rows = h.div_ceil(strip_h);
+    let eff_workers = workers.min(strip_rows.max(1));
+
+    let bit_strips: Vec<&mut [u64]> = state.curr_bits.chunks_mut(strip_h * stride_words).collect();
+    let depth_strips: Vec<&mut [f32]> = state.curr_depth.chunks_mut(strip_h * w).collect();
+    let mut strips: Vec<TemporalStrip<'_>> = bit_strips
+        .into_iter()
+        .zip(depth_strips)
+        .enumerate()
+        .map(|(sy, (b, d))| (sy, b, d))
+        .collect();
+
+    let chunk_size = strips.len().div_ceil(eff_workers);
+    let chunks: Vec<&mut [TemporalStrip<'_>]> = strips.chunks_mut(chunk_size).collect();
+
+    std::thread::scope(|s| {
+        for chunk in chunks {
+            s.spawn(move || {
+                let mut scratch = TileScratch::default();
+                let mut blend_scratch = TileScratch::default();
+                let mut tile_words = [0u64; TILE_H];
+
+                for (sy, c_bits, c_depth) in chunk.iter_mut() {
+                    let y0 = *sy * strip_h;
+                    let rows = (h - y0).min(strip_h);
+                    for tx in 0..tile_cols {
+                        render_plan_tile_rows(
+                            spec,
+                            accel,
+                            &plan,
+                            tx,
+                            y0,
+                            rows,
+                            &mut scratch,
+                            &mut blend_scratch,
+                        );
+                        quantize_tile_reprojected(
+                            spec,
+                            &curr_cam,
+                            prev_cam_opt.as_ref(),
+                            tx,
+                            y0,
+                            rows,
+                            &scratch.luma,
+                            &scratch.depth,
+                            prev_bits,
+                            prev_depth,
+                            &mut tile_words[..rows],
+                            has_prev,
+                        );
+                        let x0 = tx * TILE_W;
+                        for ly in 0..rows {
+                            c_bits[ly * stride_words + tx] = tile_words[ly];
+                            c_depth[ly * w + x0..ly * w + x0 + TILE_W]
+                                .copy_from_slice(&scratch.depth[ly * TILE_W..(ly + 1) * TILE_W]);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    curr_cam
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,5 +1081,27 @@ mod tests {
             build_frame_plan(&spec, 15),
             FrameRenderPlan::Single(_)
         ));
+    }
+
+    #[test]
+    fn temporal_reprojection_deterministic_across_threads() {
+        let src = r#"
+            render { width 128 height 36 fps 30 duration 1.0 reproject on hysteresis 0.08 }
+            camera { path orbit pos 0 2.0 6.0 target 0 1.4 0 fov 54 }
+            biome { kind monolith seed 9001 density 0.5 }
+            box { pos 0 1.5 0 size 1.5 2.5 1.5 }
+        "#;
+        let spec = parse_scene(src).unwrap();
+        let accel = SceneAccel::compile(&spec);
+
+        let mut st1 = TemporalState::new(128, 36);
+        let mut st4 = TemporalState::new(128, 36);
+        for f in 0..8u32 {
+            let c1 = render_temporal_frame(&spec, &accel, f, 1, &mut st1);
+            let c4 = render_temporal_frame(&spec, &accel, f, 4, &mut st4);
+            assert_eq!(st1.curr_bits, st4.curr_bits, "frame {f} reprojection mismatch");
+            st1.advance(c1);
+            st4.advance(c4);
+        }
     }
 }

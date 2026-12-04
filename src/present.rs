@@ -4,14 +4,60 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{PresentMode, Result};
+use crate::{PresentMode, Result, SyncMode};
 
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
 const ALT_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J";
 const ALT_EXIT: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+const KITTY_DELETE_ID1: &[u8] = b"\x1b_Ga=d,d=i,i=1\x1b\\";
 
 static SAVED_STTY: Mutex<Option<String>> = Mutex::new(None);
+
+/// Detect whether DEC Mode 2026 synchronized brackets should be emitted.
+/// Disables brackets by default inside multiplexers (`tmux`, `screen`, `zellij`, WezTerm mux)
+/// to avoid cursor flicker when outer client capabilities differ.
+pub fn detect_sync_support(mode: SyncMode) -> bool {
+    detect_sync_support_with(mode, |key| std::env::var(key).ok())
+}
+
+pub fn detect_sync_support_with<F>(mode: SyncMode, env_get: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match mode {
+        SyncMode::On => true,
+        SyncMode::Off => false,
+        SyncMode::Auto => {
+            let in_mux = ["TMUX", "STY", "ZELLIJ", "WEZTERM_UNIX_SOCKET"]
+                .iter()
+                .any(|k| env_get(k).is_some_and(|v| !v.is_empty()));
+            if in_mux {
+                return false;
+            }
+            if env_get("WT_SESSION").is_some_and(|v| !v.is_empty()) {
+                return true;
+            }
+            let term_prog = env_get("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+            let term = env_get("TERM").unwrap_or_default().to_ascii_lowercase();
+            const MODERN_HINTS: [&str; 10] = [
+                "kitty",
+                "ghostty",
+                "wezterm",
+                "alacritty",
+                "foot",
+                "contour",
+                "iterm",
+                "vscode",
+                "xterm.js",
+                "xterm-ghostty",
+            ];
+            MODERN_HINTS
+                .iter()
+                .any(|hint| term_prog.contains(hint) || term.contains(hint))
+        }
+    }
+}
 
 /// Interactive keyboard actions for `live`, `play`, and `watch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,22 +220,33 @@ pub fn spawn_input_listener(stop: Arc<AtomicBool>, is_raw_tty: bool) -> mpsc::Re
 }
 
 /// RAII terminal guard: enters alternate screen + hides cursor on creation,
-/// and ALWAYS restores terminal state on normal exit or panic unwind.
+/// and ALWAYS restores terminal state (plus optional Kitty image ID=1 cleanup) on exit or panic.
 pub struct TerminalGuard {
     active: bool,
+    kitty_cleanup: bool,
 }
 
 impl TerminalGuard {
     pub fn enter() -> Result<Self> {
+        Self::enter_with_kitty(false)
+    }
+
+    pub fn enter_with_kitty(kitty_cleanup: bool) -> Result<Self> {
         let mut out = io::stdout().lock();
         out.write_all(ALT_ENTER)?;
         out.flush()?;
-        Ok(Self { active: true })
+        Ok(Self {
+            active: true,
+            kitty_cleanup,
+        })
     }
 
     /// Construct an inactive guard for headless/buffered testing without touching stdout.
     pub fn headless() -> Self {
-        Self { active: false }
+        Self {
+            active: false,
+            kitty_cleanup: false,
+        }
     }
 }
 
@@ -197,6 +254,9 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.active {
             let mut out = io::stdout().lock();
+            if self.kitty_cleanup {
+                let _ = out.write_all(KITTY_DELETE_ID1);
+            }
             let _ = out.write_all(ALT_EXIT);
             let _ = out.flush();
             self.active = false;
@@ -250,14 +310,18 @@ impl FramePacer {
     }
 }
 
-/// Zero-allocation terminal presenter with DEC Mode 2026 atomic updates and dirty-row XOR diffing.
+/// Zero-allocation terminal presenter supporting `bin`, `braille`, `half`, `sixel`, and `kitty`
+/// with multiplexer-aware DEC Mode 2026 brackets and dirty-row XOR diffing.
 pub struct Presenter {
     width: usize,
     height: usize,
     stride_words: usize,
     mode: PresentMode,
+    sync_enabled: bool,
     prev_bits: Vec<u64>,
     out_buf: Vec<u8>,
+    rgb_scratch: Vec<u8>,
+    b64_scratch: Vec<u8>,
     has_prev: bool,
     clear_next: bool,
     last_hud_len: usize,
@@ -265,23 +329,39 @@ pub struct Presenter {
 
 impl Presenter {
     pub fn new(width: u32, height: u32, mode: PresentMode) -> Self {
+        Self::new_with_sync(width, height, mode, true)
+    }
+
+    pub fn new_with_sync(width: u32, height: u32, mode: PresentMode, sync_enabled: bool) -> Self {
         let w = width as usize;
         let h = height as usize;
         let stride_words = w / 64;
         let frame_words = stride_words * h;
-        // Pre-allocate ample capacity once so frame rendering performs zero heap allocations.
         let cap = (w * h * 4).max(16_384);
+        let (rgb_cap, b64_cap) = if mode == PresentMode::Kitty {
+            let rgb = w * h * 3;
+            (rgb, rgb.div_ceil(3) * 4)
+        } else {
+            (0, 0)
+        };
         Self {
             width: w,
             height: h,
             stride_words,
             mode,
+            sync_enabled,
             prev_bits: vec![0u64; frame_words],
             out_buf: Vec::with_capacity(cap),
+            rgb_scratch: vec![0u8; rgb_cap],
+            b64_scratch: Vec::with_capacity(b64_cap),
             has_prev: false,
             clear_next: false,
             last_hud_len: 0,
         }
+    }
+
+    pub fn sync_enabled(&self) -> bool {
+        self.sync_enabled
     }
 
     pub fn mode(&self) -> PresentMode {
@@ -292,7 +372,7 @@ impl Presenter {
         self.mode = match self.mode {
             PresentMode::Bin => PresentMode::Braille,
             PresentMode::Braille => PresentMode::Half,
-            PresentMode::Half => PresentMode::Bin,
+            PresentMode::Half | PresentMode::Sixel | PresentMode::Kitty => PresentMode::Bin,
         };
         self.has_prev = false;
         self.clear_next = true;
@@ -307,6 +387,11 @@ impl Presenter {
             self.height = h;
             self.stride_words = w / 64;
             self.prev_bits.resize(self.stride_words * h, 0);
+            if self.mode == PresentMode::Kitty {
+                let rgb = w * h * 3;
+                self.rgb_scratch.resize(rgb, 0);
+                self.b64_scratch.reserve(rgb.div_ceil(3) * 4);
+            }
             self.has_prev = false;
             self.clear_next = true;
         }
@@ -341,41 +426,58 @@ impl Presenter {
         self.encode_frame_with_hud(curr, None)
     }
 
-    /// Encode frame plus optional bottom HUD line cleanly inside DEC Mode 2026 sync brackets.
+    /// Encode frame plus optional bottom HUD line cleanly (respecting `sync_enabled` DEC 2026).
     pub fn encode_frame_with_hud(&mut self, curr: &[u64], hud: Option<&str>) -> &[u8] {
         debug_assert_eq!(curr.len(), self.prev_bits.len());
         self.out_buf.clear();
-        self.out_buf.extend_from_slice(SYNC_BEGIN);
+        if self.sync_enabled {
+            self.out_buf.extend_from_slice(SYNC_BEGIN);
+        }
         if self.clear_next {
             self.out_buf.extend_from_slice(b"\x1b[2J");
             self.clear_next = false;
         }
 
-        let group_h = match self.mode {
-            PresentMode::Bin => 1usize,
-            PresentMode::Half => 2usize,
-            PresentMode::Braille => 4usize,
+        let term_rows = match self.mode {
+            PresentMode::Bin | PresentMode::Half | PresentMode::Braille => {
+                let group_h = match self.mode {
+                    PresentMode::Bin => 1usize,
+                    PresentMode::Half => 2usize,
+                    PresentMode::Braille => 4usize,
+                    _ => unreachable!(),
+                };
+                let rows = self.height.div_ceil(group_h);
+                for ty in 0..rows {
+                    let y0 = ty * group_h;
+                    let y1 = (y0 + group_h).min(self.height);
+                    if !self.row_is_dirty(curr, y0, y1) {
+                        continue;
+                    }
+                    self.out_buf.extend_from_slice(b"\x1b[");
+                    push_usize_ascii(&mut self.out_buf, ty + 1);
+                    self.out_buf.extend_from_slice(b";1H");
+                    match self.mode {
+                        PresentMode::Bin => self.emit_bin_row(curr, y0),
+                        PresentMode::Half => self.emit_half_row(curr, y0),
+                        PresentMode::Braille => self.emit_braille_row(curr, y0),
+                        _ => unreachable!(),
+                    }
+                }
+                rows
+            }
+            PresentMode::Sixel => {
+                if !self.has_prev || curr != self.prev_bits.as_slice() {
+                    self.emit_sixel_frame(curr);
+                }
+                self.height.div_ceil(16) + 1
+            }
+            PresentMode::Kitty => {
+                if !self.has_prev || curr != self.prev_bits.as_slice() {
+                    self.emit_kitty_frame(curr);
+                }
+                self.height.div_ceil(16) + 1
+            }
         };
-        let term_rows = self.height.div_ceil(group_h);
-
-        for ty in 0..term_rows {
-            let y0 = ty * group_h;
-            let y1 = (y0 + group_h).min(self.height);
-            if !self.row_is_dirty(curr, y0, y1) {
-                continue;
-            }
-
-            // 1-based ANSI cursor positioning `\x1b[{row};1H`
-            self.out_buf.extend_from_slice(b"\x1b[");
-            push_usize_ascii(&mut self.out_buf, ty + 1);
-            self.out_buf.extend_from_slice(b";1H");
-
-            match self.mode {
-                PresentMode::Bin => self.emit_bin_row(curr, y0),
-                PresentMode::Half => self.emit_half_row(curr, y0),
-                PresentMode::Braille => self.emit_braille_row(curr, y0),
-            }
-        }
 
         if let Some(text) = hud {
             self.out_buf.extend_from_slice(b"\x1b[");
@@ -394,11 +496,156 @@ impl Presenter {
         if self.mode == PresentMode::Bin {
             self.out_buf.extend_from_slice(b"\x1b[0m");
         }
-        self.out_buf.extend_from_slice(SYNC_END);
+        if self.sync_enabled {
+            self.out_buf.extend_from_slice(SYNC_END);
+        }
 
         self.prev_bits.copy_from_slice(curr);
         self.has_prev = true;
         &self.out_buf
+    }
+
+    fn emit_sixel_rle(&mut self, ch: u8, count: usize) {
+        if count >= 4 {
+            self.out_buf.push(b'!');
+            push_usize_ascii(&mut self.out_buf, count);
+            self.out_buf.push(ch);
+        } else {
+            for _ in 0..count {
+                self.out_buf.push(ch);
+            }
+        }
+    }
+
+    fn emit_sixel_frame(&mut self, curr: &[u64]) {
+        self.out_buf.extend_from_slice(b"\x1b[1;1H\x1bP0;1q\"1;1;");
+        push_usize_ascii(&mut self.out_buf, self.width);
+        self.out_buf.push(b';');
+        push_usize_ascii(&mut self.out_buf, self.height);
+        self.out_buf
+            .extend_from_slice(b"#0;2;0;0;0#1;2;100;100;100");
+
+        let bands = self.height.div_ceil(6);
+        for band in 0..bands {
+            let y0 = band * 6;
+            let valid_rows = (self.height - y0).min(6);
+            let valid_mask = (1u8 << valid_rows) - 1;
+
+            // Color #0 (dark pixels)
+            self.out_buf.extend_from_slice(b"#0");
+            let mut run_ch = 0u8;
+            let mut run_len = 0usize;
+            for x in 0..self.width {
+                let mut m = 0u8;
+                for dy in 0..valid_rows {
+                    if !Self::get_bit(curr, self.stride_words, x, y0 + dy) {
+                        m |= 1u8 << dy;
+                    }
+                }
+                let ch = 0x3F + (m & valid_mask);
+                if run_len == 0 {
+                    run_ch = ch;
+                    run_len = 1;
+                } else if ch == run_ch {
+                    run_len += 1;
+                } else {
+                    self.emit_sixel_rle(run_ch, run_len);
+                    run_ch = ch;
+                    run_len = 1;
+                }
+            }
+            if run_len > 0 {
+                self.emit_sixel_rle(run_ch, run_len);
+            }
+
+            // Carriage return `$`, then Color #1 (bright pixels)
+            self.out_buf.extend_from_slice(b"$#1");
+            run_len = 0;
+            for x in 0..self.width {
+                let mut m = 0u8;
+                for dy in 0..valid_rows {
+                    if Self::get_bit(curr, self.stride_words, x, y0 + dy) {
+                        m |= 1u8 << dy;
+                    }
+                }
+                let ch = 0x3F + (m & valid_mask);
+                if run_len == 0 {
+                    run_ch = ch;
+                    run_len = 1;
+                } else if ch == run_ch {
+                    run_len += 1;
+                } else {
+                    self.emit_sixel_rle(run_ch, run_len);
+                    run_ch = ch;
+                    run_len = 1;
+                }
+            }
+            if run_len > 0 {
+                self.emit_sixel_rle(run_ch, run_len);
+            }
+
+            if band + 1 < bands {
+                self.out_buf.push(b'-');
+            }
+        }
+        self.out_buf.extend_from_slice(b"\x1b\\");
+    }
+
+    fn emit_kitty_frame(&mut self, curr: &[u64]) {
+        let need_rgb = self.width * self.height * 3;
+        if self.rgb_scratch.len() != need_rgb {
+            self.rgb_scratch.resize(need_rgb, 0);
+        }
+        let mut p = 0usize;
+        for y in 0..self.height {
+            let row_base = y * self.stride_words;
+            for wx in 0..self.stride_words {
+                let word = curr[row_base + wx];
+                for bi in 0..64 {
+                    let v = if ((word >> (63 - bi)) & 1) != 0 {
+                        0xFFu8
+                    } else {
+                        0x00u8
+                    };
+                    self.rgb_scratch[p] = v;
+                    self.rgb_scratch[p + 1] = v;
+                    self.rgb_scratch[p + 2] = v;
+                    p += 3;
+                }
+            }
+        }
+
+        encode_base64(&self.rgb_scratch, &mut self.b64_scratch);
+        self.out_buf.extend_from_slice(b"\x1b[1;1H");
+
+        const CHUNK: usize = 4096; // Strictly a multiple of 4 <= 4096
+        let total = self.b64_scratch.len();
+        let mut off = 0usize;
+        let mut first = true;
+        while off < total || first {
+            let end = (off + CHUNK).min(total);
+            let more = u8::from(end < total);
+            if first {
+                self.out_buf.extend_from_slice(b"\x1b_Ga=T,f=24,s=");
+                push_usize_ascii(&mut self.out_buf, self.width);
+                self.out_buf.extend_from_slice(b",v=");
+                push_usize_ascii(&mut self.out_buf, self.height);
+                self.out_buf.extend_from_slice(b",i=1,q=2,m=");
+                self.out_buf.push(b'0' + more);
+                first = false;
+            } else {
+                self.out_buf.extend_from_slice(b"\x1b_Gm=");
+                self.out_buf.push(b'0' + more);
+            }
+            self.out_buf.push(b';');
+            self.out_buf
+                .extend_from_slice(&self.b64_scratch[off..end]);
+            self.out_buf.extend_from_slice(b"\x1b\\");
+            off = end;
+            if total == 0 {
+                break;
+            }
+        }
     }
 
     fn emit_bin_row(&mut self, curr: &[u64], y: usize) {
@@ -499,6 +746,35 @@ fn push_usize_ascii(buf: &mut Vec<u8>, mut v: usize) {
     }
     for i in (0..n).rev() {
         buf.push(digits[i]);
+    }
+}
+
+fn encode_base64(src: &[u8], dst: &mut Vec<u8>) {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    dst.clear();
+    dst.reserve(src.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= src.len() {
+        let v = ((src[i] as u32) << 16) | ((src[i + 1] as u32) << 8) | (src[i + 2] as u32);
+        dst.push(TABLE[((v >> 18) & 0x3F) as usize]);
+        dst.push(TABLE[((v >> 12) & 0x3F) as usize]);
+        dst.push(TABLE[((v >> 6) & 0x3F) as usize]);
+        dst.push(TABLE[(v & 0x3F) as usize]);
+        i += 3;
+    }
+    let rem = src.len() - i;
+    if rem == 1 {
+        let v = (src[i] as u32) << 16;
+        dst.push(TABLE[((v >> 18) & 0x3F) as usize]);
+        dst.push(TABLE[((v >> 12) & 0x3F) as usize]);
+        dst.push(b'=');
+        dst.push(b'=');
+    } else if rem == 2 {
+        let v = ((src[i] as u32) << 16) | ((src[i + 1] as u32) << 8);
+        dst.push(TABLE[((v >> 18) & 0x3F) as usize]);
+        dst.push(TABLE[((v >> 12) & 0x3F) as usize]);
+        dst.push(TABLE[((v >> 6) & 0x3F) as usize]);
+        dst.push(b'=');
     }
 }
 
@@ -630,5 +906,70 @@ mod tests {
         let _ = p.encode_frame(&frame);
         let bytes = p.encode_frame(&frame);
         assert_eq!(bytes, [SYNC_BEGIN, SYNC_END].concat().as_slice());
+    }
+
+    #[test]
+    fn multiplexer_env_detection_disables_sync_in_tmux_screen_zellij() {
+        assert!(!detect_sync_support_with(SyncMode::Auto, |k| {
+            if k == "TMUX" { Some("/tmp/tmux-1000/default,1,0".into()) }
+            else if k == "TERM_PROGRAM" { Some("ghostty".into()) }
+            else { None }
+        }));
+        assert!(!detect_sync_support_with(SyncMode::Auto, |k| {
+            if k == "STY" { Some("1234.pts".into()) } else { None }
+        }));
+        assert!(!detect_sync_support_with(SyncMode::Auto, |k| {
+            if k == "ZELLIJ" { Some("0".into()) } else { None }
+        }));
+        assert!(detect_sync_support_with(SyncMode::Auto, |k| {
+            if k == "TERM_PROGRAM" { Some("WezTerm".into()) } else { None }
+        }));
+        assert!(detect_sync_support_with(SyncMode::On, |k| {
+            if k == "TMUX" { Some("1".into()) } else { None }
+        }));
+        assert!(!detect_sync_support_with(SyncMode::Off, |k| {
+            if k == "TERM_PROGRAM" { Some("kitty".into()) } else { None }
+        }));
+
+        let mut p_nosync = Presenter::new_with_sync(64, 8, PresentMode::Half, false);
+        let frame = vec![0u64; 8];
+        let encoded = p_nosync.encode_frame(&frame);
+        assert!(!encoded.starts_with(SYNC_BEGIN));
+        assert!(!encoded.ends_with(SYNC_END));
+    }
+
+    #[test]
+    fn sixel_framing_emits_valid_dcs_palette_and_bands() {
+        let mut p = Presenter::new_with_sync(64, 14, PresentMode::Sixel, false);
+        let mut frame = vec![0u64; 14];
+        frame[0] = u64::MAX;
+        frame[7] = 0xFF00_FF00_FF00_FF00;
+        let out = String::from_utf8(p.encode_frame(&frame).to_vec()).unwrap();
+        assert!(out.contains("\x1bP0;1q\"1;1;64;14#0;2;0;0;0#1;2;100;100;100"));
+        assert!(out.ends_with("\x1b\\"));
+        // 14 rows => ceil(14 / 6) = 3 bands => exactly 2 '-' band separators inside DCS body
+        let body = out.split("#1;2;100;100;100").nth(1).unwrap();
+        assert_eq!(body.matches('-').count(), 2);
+    }
+
+    #[test]
+    fn kitty_framing_emits_valid_chunked_apc_and_base64_roundtrip() {
+        // 64 x 36 = 2,304 pixels => 6,912 RGB bytes => 9,216 base64 bytes => 3 chunks (4096, 4096, 1024)
+        let mut p = Presenter::new_with_sync(64, 36, PresentMode::Kitty, false);
+        let frame = vec![0xAA55_AA55_AA55_AA55u64; 36];
+        let out = String::from_utf8(p.encode_frame(&frame).to_vec()).unwrap();
+        assert!(out.contains("\x1b_Ga=T,f=24,s=64,v=36,i=1,q=2,m=1;"));
+        assert!(out.contains("\x1b_Gm=1;"));
+        assert!(out.contains("\x1b_Gm=0;"));
+
+        // Verify chunk bounds and concatenated base64 length
+        let mut b64_len = 0usize;
+        for part in out.split("\x1b_G").skip(1) {
+            let payload = part.split(';').nth(1).unwrap().trim_end_matches("\x1b\\");
+            assert!(payload.len() <= 4096);
+            assert_eq!(payload.len() % 4, 0);
+            b64_len += payload.len();
+        }
+        assert_eq!(b64_len, (64 * 36 * 3usize).div_ceil(3) * 4);
     }
 }

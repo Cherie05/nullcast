@@ -4,11 +4,11 @@ set -euo pipefail
 export CARGO_BUILD_JOBS=2
 
 echo "=== 1. Running unit & integration test suite ==="
-nice -n 10 cargo test -- --test-threads=2
+./scripts/safe-cargo.sh test -- --test-threads=2
 
 echo ""
 echo "=== 2. Building optimized release binary (jobs=2, thin LTO) ==="
-nice -n 10 cargo build --release
+./scripts/safe-cargo.sh build --release
 
 BIN="./target/release/bitframe"
 TMP_DIR="$(mktemp -d)"

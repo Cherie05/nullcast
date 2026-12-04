@@ -21,14 +21,17 @@ All builds and test runs follow the low-RAM workstation guardrails:
    - Samples `±eps` across `cell_size` boundaries in `Forest`, `Tunnel`, and `Rain` biomes (`|d(p + eps) - d(p - eps)| <= 2.5 * eps`).
 4. **Loop Phase Wrap (`src/render.rs`):**
    - Confirms `frame 0` and `frame N` produce bit-identical `luma` and `depth` buffers for `Orbit` and `Tunnel` loop rigs.
-5. **Temporal Hysteresis & SWAR Packing (`src/quantize.rs`):**
+5. **3D Motion-Reprojected Hysteresis & SWAR Packing (`src/quantize.rs`, `src/render.rs`):**
    - Verifies embedded `64×64` void-and-cluster blue-noise table is an exact permutation of `0..4095`.
    - Confirms `hysteresis` deadband suppresses sub-pixel oscillation (`0` flips inside deadband) while pure black (`0.0`) and pure white (`1.0`) never latch.
-6. **Terminal Presenter Diffing & Framing (`src/present.rs`):**
-   - Confirms DEC Mode 2026 (`\x1b[?2026h` ... `\x1b[?2026l`) wraps every update.
+   - Verifies 3D depth reprojection + disocclusion checks produce bit-identical output across `-t 1` and `-t 4`.
+6. **Terminal Presenter, Multiplexer Detection, Sixel & Kitty (`src/present.rs`):**
+   - Confirms DEC Mode 2026 (`\x1b[?2026h` ... `\x1b[?2026l`) wraps updates when enabled and is automatically suppressed inside `tmux`, `screen`, and `Zellij` under `--sync auto`.
    - Verifies dirty-row XOR diffing reduces emitted stdout bytes by `>= 40%` on static-sky scenes across `bin`, `half`, and `braille` modes.
-7. **GIF89a LZW, Hot-Reload & Multi-Shot Timeline (`src/gif.rs`, `src/main.rs`, `src/dsl.rs`, `src/render.rs`):**
+   - Verifies Sixel DCS palette + 6-row RLE bands and chunked Base64 Kitty graphics APC framing (`q=2`, `i=1`).
+7. **GIF89a LZW, Hot-Reload, Multi-Shot Timeline & `.bvid` v1/v2 Compatibility (`src/gif.rs`, `src/codec.rs`, `src/main.rs`, `src/dsl.rs`, `src/render.rs`):**
    - Verifies `GIF89a` header, `NETSCAPE2.0` loop extension, 4096-code dictionary resets with lossless LZW decode round-trip, and `0x3B` trailer.
+   - Verifies `.bvid` v2 `8×8` tile-mask codec round-trips bit-identically and retains full `.bvid` v1 backward compatibility across all canonical scenes.
    - Verifies `HotReloader` preserves the last valid scene on syntax/validation errors and recovers cleanly once fixed.
    - Verifies multi-shot `cut` / `dissolve` boundary frame alignment and backward compatibility with all v0.1 `.bscene` files.
 

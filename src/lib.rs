@@ -22,6 +22,10 @@ pub enum PresentMode {
     Braille,
     /// Half-block characters (` `, `▀`, `▄`, `█`), mapping 1x2 pixel blocks.
     Half,
+    /// Native Sixel 2-color DCS pixel stream (`ESC P ... q ... ESC \`).
+    Sixel,
+    /// Native Kitty Graphics Protocol chunked 24-bit RGB APC stream.
+    Kitty,
 }
 
 impl PresentMode {
@@ -30,8 +34,52 @@ impl PresentMode {
             "bin" => Ok(Self::Bin),
             "braille" => Ok(Self::Braille),
             "half" => Ok(Self::Half),
+            "sixel" => Ok(Self::Sixel),
+            "kitty" => Ok(Self::Kitty),
             _ => Err(Error::Cli(format!(
-                "invalid --mode '{s}', expected one of: bin, braille, half"
+                "invalid --mode '{s}', expected one of: bin, braille, half, sixel, kitty"
+            ))),
+        }
+    }
+}
+
+/// DEC Mode 2026 synchronized update policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl SyncMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            _ => Err(Error::Cli(format!(
+                "invalid --sync '{s}', expected one of: auto, on, off"
+            ))),
+        }
+    }
+}
+
+/// `.bvid` container version selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodecVersion {
+    V1,
+    #[default]
+    V2,
+}
+
+impl CodecVersion {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "v1" | "1" => Ok(Self::V1),
+            "v2" | "2" => Ok(Self::V2),
+            _ => Err(Error::Cli(format!(
+                "invalid --codec '{s}', expected one of: v1, v2"
             ))),
         }
     }
@@ -79,6 +127,7 @@ pub struct CliOverrides {
     pub fps: Option<u32>,
     pub loop_flag: Option<bool>,
     pub threads: Option<usize>,
+    pub reproject: Option<bool>,
 }
 
 /// Resolve thread count safely: explicit `--threads N` (clamped >= 1) or

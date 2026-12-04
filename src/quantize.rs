@@ -1,4 +1,5 @@
 use crate::dsl::{DitherKind, SceneSpec};
+use crate::math::CameraBasis;
 use crate::render::{TILE_PIXELS, TILE_W};
 
 /// 4x4 Bayer ordered dithering rank table (`0..15`).
@@ -78,17 +79,16 @@ pub const BLUE_NOISE_64X64: [u16; 4096] = [
     3802, 1892,  752, 3627, 2173, 3795, 1772, 3276,  897, 3016,   31, 2609, 3879,  348, 2546,  926, 3667, 2046, 3313, 1016, 1914,  425, 2523, 1096,  126, 3858,  528, 2694, 3431,  744, 2510, 1447, 1876, 3962, 2362, 3097, 3673,  768, 3911, 2995,   84, 2435, 3806, 2210, 3022, 3579,  760, 2669, 1218, 2206, 1621, 2763, 3458,  430, 3895, 1641, 2567, 3396,  302, 4061, 2731, 3638, 2994,  165,
 ];
 
-/// Branchless SWAR quantization of one 64-pixel tile row into a `u64` word (MSB = `lx = 0`).
+/// Branchless SWAR quantization of one 64-pixel tile row with per-pixel `valid_mask` priors.
 #[inline]
-pub fn quantize_row_swar(
+pub fn quantize_row_swar_masked(
     row_luma: &[f32; TILE_W],
     global_y: usize,
     dither: DitherKind,
     hysteresis: f32,
-    has_prev: bool,
     prev_word: u64,
+    valid_mask: u64,
 ) -> u64 {
-    let delta = if has_prev { hysteresis } else { 0.0 };
     let y_blue = (global_y & 63) << 6;
     let y_bayer = (global_y & 3) << 2;
     let mut word = 0u64;
@@ -106,15 +106,31 @@ pub fn quantize_row_swar(
                     (BAYER_4X4[y_bayer | (lx & 3)] as f32 + 0.5) * (1.0 / 16.0)
                 }
             };
-            let prev_bit = ((prev_word >> (63 - lx)) & 1) as i32;
-            let sign = (1 - (prev_bit << 1)) as f32;
-            let eff = (t + delta * sign).clamp(0.002, 0.998);
+            let shift = 63 - lx;
+            let valid = ((valid_mask >> shift) & 1) as i32;
+            let prev_bit = ((prev_word >> shift) & 1) as i32;
+            let sign = (valid * (1 - (prev_bit << 1))) as f32;
+            let eff = (t + hysteresis * sign).clamp(0.002, 0.998);
             let bit = u8::from(row_luma[lx] >= eff);
             byte |= bit << (7 - k);
         }
         word |= (byte as u64) << (56 - byte_idx * 8);
     }
     word
+}
+
+/// Branchless SWAR quantization of one 64-pixel tile row into a `u64` word (MSB = `lx = 0`).
+#[inline]
+pub fn quantize_row_swar(
+    row_luma: &[f32; TILE_W],
+    global_y: usize,
+    dither: DitherKind,
+    hysteresis: f32,
+    has_prev: bool,
+    prev_word: u64,
+) -> u64 {
+    let valid_mask = if has_prev { u64::MAX } else { 0 };
+    quantize_row_swar_masked(row_luma, global_y, dither, hysteresis, prev_word, valid_mask)
 }
 
 /// Quantize a rendered `64 x rows` strip starting at `y0` into the corresponding packed `u64` words.
@@ -142,6 +158,114 @@ pub fn quantize_tile_swar(
             .expect("tile width is 64");
         curr_band[word_idx] =
             quantize_row_swar(row_slice, y0 + ly, dither, hyst, has_prev, prev_word);
+    }
+}
+
+/// Quantize a `64 x rows` strip with 3D camera motion reprojection and depth disocclusion checks.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_tile_reprojected(
+    spec: &SceneSpec,
+    curr_cam: &CameraBasis,
+    prev_cam: Option<&CameraBasis>,
+    tx: usize,
+    y0: usize,
+    rows: usize,
+    tile_luma: &[f32; TILE_PIXELS],
+    tile_depth: &[f32; TILE_PIXELS],
+    prev_bits: &[u64],
+    prev_depth: &[f32],
+    curr_tile_out: &mut [u64],
+    has_prev: bool,
+) {
+    let w = spec.render.width as usize;
+    let h = spec.render.height as usize;
+    let stride_words = w / TILE_W;
+    let dither = spec.render.dither;
+    let hyst = spec.render.hysteresis;
+
+    let Some(pcam) = prev_cam.filter(|_| has_prev && spec.render.reproject) else {
+        for (ly, out_word) in curr_tile_out.iter_mut().enumerate().take(rows) {
+            let py = y0 + ly;
+            let prev_word = if has_prev {
+                prev_bits[py * stride_words + tx]
+            } else {
+                0
+            };
+            let src_start = ly * TILE_W;
+            let row_slice: &[f32; TILE_W] = (&tile_luma[src_start..src_start + TILE_W])
+                .try_into()
+                .expect("tile width is 64");
+            *out_word = quantize_row_swar(row_slice, py, dither, hyst, has_prev, prev_word);
+        }
+        return;
+    };
+
+    let inv_w = 1.0 / (w as f32);
+    let inv_h = 1.0 / (h as f32);
+    let max_d = spec.render.max_dist;
+    let sky_thresh = max_d * 0.99;
+    let proj_scale_x = 1.0 / (pcam.aspect * pcam.tan_half_fov).max(1e-5);
+    let proj_scale_y = 1.0 / pcam.tan_half_fov.max(1e-5);
+
+    for (ly, out_word) in curr_tile_out.iter_mut().enumerate().take(rows) {
+        let py = y0 + ly;
+        let v_ndc = 1.0 - 2.0 * ((py as f32 + 0.5) * inv_h);
+        let row_off = ly * TILE_W;
+        let mut prev_word = 0u64;
+        let mut valid_mask = 0u64;
+
+        for lx in 0..TILE_W {
+            let px = tx * TILE_W + lx;
+            let hit_t = tile_depth[row_off + lx];
+            let shift = 63 - lx;
+
+            if hit_t >= sky_thresh {
+                if prev_depth[py * w + px] >= sky_thresh {
+                    let bit = (prev_bits[py * stride_words + tx] >> shift) & 1;
+                    prev_word |= bit << shift;
+                    valid_mask |= 1u64 << shift;
+                }
+                continue;
+            }
+
+            let u_ndc = 2.0 * ((px as f32 + 0.5) * inv_w) - 1.0;
+            let rd = curr_cam.ray_dir(u_ndc, v_ndc);
+            let world_p = curr_cam.origin.add(rd.scale(hit_t));
+            let rel = world_p.sub(pcam.origin);
+            let z_cam = rel.dot(pcam.forward);
+            if z_cam <= 0.05 {
+                continue;
+            }
+
+            let x_cam = rel.dot(pcam.right);
+            let y_cam = rel.dot(pcam.up);
+            let pu = (x_cam / z_cam) * proj_scale_x;
+            let pv = (y_cam / z_cam) * proj_scale_y;
+            let pfx = (pu + 1.0) * 0.5 * (w as f32) - 0.5;
+            let pfy = (1.0 - pv) * 0.5 * (h as f32) - 0.5;
+            let pix = pfx.round() as i32;
+            let piy = pfy.round() as i32;
+
+            if pix < 0 || pix >= (w as i32) || piy < 0 || piy >= (h as i32) {
+                continue;
+            }
+
+            let p_ux = pix as usize;
+            let p_uy = piy as usize;
+            let reproj_dist = rel.length();
+            let prev_d = prev_depth[p_uy * w + p_ux];
+            if (reproj_dist - prev_d).abs() <= (0.12 + 0.08 * reproj_dist) {
+                let word = prev_bits[p_uy * stride_words + (p_ux >> 6)];
+                let bit = (word >> (63 - (p_ux & 63))) & 1;
+                prev_word |= bit << shift;
+                valid_mask |= 1u64 << shift;
+            }
+        }
+
+        let row_slice: &[f32; TILE_W] = (&tile_luma[row_off..row_off + TILE_W])
+            .try_into()
+            .expect("tile width is 64");
+        *out_word = quantize_row_swar_masked(row_slice, py, dither, hyst, prev_word, valid_mask);
     }
 }
 

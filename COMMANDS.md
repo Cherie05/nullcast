@@ -4,32 +4,32 @@
 
 ### `live` — Render directly to terminal
 ```bash
-bitframe live <scene.bscene> [--mode bin|braille|half] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
+bitframe live <scene.bscene> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
 ```
 Interactive TTY key controls (`stty` raw/non-echo with RAII restore):
 - `Space`: pause / resume
 - `Left` / `,` and `Right` / `.`: step backward / forward 1 frame
-- `m`: cycle mode (`bin` → `braille` → `half`)
+- `m`: cycle mode (`bin` → `braille` → `half` → `sixel` → `kitty`)
 - `[` / `]`: playback speed (`0.25x`, `0.50x`, `1.00x`, `2.00x`)
 - `s`: save current frame to `snapshot_f<frame>.pbm`
 - `q` / `Esc`: quit and restore terminal
 
 ### `watch` — Live Hot-Reload Scene Authoring
 ```bash
-bitframe watch <scene.bscene> [--mode bin|braille|half] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
+bitframe watch <scene.bscene> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
 ```
 Polls `.bscene` modification every ~100 ms. Valid edits swap immediately without leaving alternate screen; invalid edits preserve the last working frame and show the parse error in the bottom HUD line.
 
 ### `bake` — Stream Scene to `.bvid`
 ```bash
-bitframe bake <scene.bscene> -o <out.bvid> [--threads|-t N] [--width W] [--height H] [--fps N]
+bitframe bake <scene.bscene> -o <out.bvid> [--codec v2|v1] [--reproject on|off] [--threads|-t N] [--width W] [--height H] [--fps N]
 ```
 
 ### `play` — Stream `.bvid` Playback
 ```bash
-bitframe play <in.bvid> [--mode bin|braille|half] [--loop]
+bitframe play <in.bvid> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--loop]
 ```
-Supports all interactive key controls including `.bvid` keyframe seek-table frame stepping.
+Supports all interactive key controls including `.bvid` keyframe seek-table frame stepping. `--sync auto` automatically disables DEC Mode 2026 inside `tmux`, GNU `screen`, and `Zellij`.
 
 ### `export` — Built-In Pure-Rust 1-Bit GIF89a
 ```bash
