@@ -46,10 +46,13 @@ All builds and test runs follow the low-RAM workstation guardrails:
 Baking any scene with `-t 1` and `-t 4` MUST emit identical `.bvid` SHA-256 digests:
 
 ```bash
-./target/release/bitframe bench scenes/forest_walk_30s.bscene
-./target/release/bitframe bench scenes/loop_rain_4s.bscene
-./target/release/bitframe bench scenes/loop_tunnel_4s.bscene
-./target/release/bitframe bench scenes/monolith_orbit_10s.bscene
+./target/release/bitframe bench scenes/v0.4/skyline_colonnade_loop_6s.bscene
+./target/release/bitframe bench scenes/v0.4/citadel_short_film_12s.bscene
+./target/release/bitframe bench scenes/v0.4/kinetic_array_orbit_8s.bscene
+./target/release/bitframe bench scenes/v0.1/forest_walk_30s.bscene
+./target/release/bitframe bench scenes/v0.1/loop_rain_4s.bscene
+./target/release/bitframe bench scenes/v0.1/loop_tunnel_4s.bscene
+./target/release/bitframe bench scenes/v0.1/monolith_orbit_10s.bscene
 ```
 
 Each run asserts `sha256(-t 1) == sha256(-t 4)` directly using the built-in FIPS 180-4 SHA-256 implementation.
@@ -60,7 +63,7 @@ Each run asserts `sha256(-t 1) == sha256(-t 4)` directly using the built-in FIPS
 
 * **Streaming Memory Ceiling (< 32 MB RSS):** `bake` and `play` keep only a 2-frame packed bitplane pair (`prev`, `curr: Vec<u64>`) and reusable tile/codec buffers. Verify via `/usr/bin/time -v`:
   ```bash
-  /usr/bin/time -v ./target/release/bitframe bake scenes/forest_walk_30s.bscene -o /tmp/forest.bvid
+  /usr/bin/time -v ./target/release/bitframe bake scenes/v0.1/forest_walk_30s.bscene -o /tmp/forest.bvid
   ```
 * **Lossless 900-Frame Round-Trip & Seek Table:** `codec::tests::lossless_900_frame_codec_roundtrip_and_seek` verifies all 900 encoded frames (`I` every 60 frames + `P` XOR-delta + adaptive zero-skip RLE) decode bit-for-bit and random-access seek via the `BVIX` trailing seek table.
 
@@ -71,7 +74,7 @@ Each run asserts `sha256(-t 1) == sha256(-t 4)` directly using the built-in FIPS
 Dump diagnostic `.pbm` (`P4` 1-bit) passes for any frame:
 
 ```bash
-./target/release/bitframe inspect scenes/forest_walk_30s.bscene --frame 0 --out-dir /tmp/diag
+./target/release/bitframe inspect scenes/v0.4/skyline_colonnade_loop_6s.bscene --frame 0 --out-dir /tmp/diag
 ```
 
 Inspect the three generated passes (`depth.pbm`, `luma.pbm`, `dither.pbm`):

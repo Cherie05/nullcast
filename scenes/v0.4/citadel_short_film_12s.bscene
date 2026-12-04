@@ -1,0 +1,143 @@
+# citadel_short_film_12s.bscene (Engine v0.4.0+)
+# 12-second 3-shot multi-camera architectural reveal:
+#   walk approach -> sharp cut low-angle tower tilt -> dissolve into summit orbit.
+# Showcases Euler `rot`, `smooth_subtract` carved cross-portal, tilted capsule buttresses,
+# contrasting dark/bright albedos, `reproject true`, and .bvid v2 compression.
+
+render {
+    width 128
+    height 36
+    fps 30
+    loop false
+    dither blue
+    hysteresis 0.07
+    reproject true
+    max_steps 96
+    max_dist 80.0
+}
+
+camera {
+    path walk
+    pos 0.0 1.65 13.5
+    target 0.0 2.2 0.0
+    speed 1.85
+    fov 58.0
+}
+
+light {
+    dir 0.35 0.68 0.64
+    fog_density 0.022
+    fog_bias 0.04
+    ambient 0.16
+    shadow_softness 10.0
+    ao_strength 0.55
+    contrast 1.58
+}
+
+biome {
+    kind monolith
+    seed 4201
+    density 0.50
+    cell_size 8.5
+    ground_y 0.0
+}
+
+# Obsidian base plinth
+box {
+    pos 0.0 0.35 0.0
+    size 4.8 0.70 4.8
+    round 0.08
+    op union
+    albedo 0.18
+}
+
+# Rotated diamond monolith slab
+box {
+    pos 0.0 2.8 0.0
+    size 2.1 4.8 2.1
+    rot 0.0 45.0 0.0
+    round 0.08
+    op smooth_union 0.22
+    albedo 0.94
+}
+
+# Crosswise arched portal carved through the monolith core
+cylinder {
+    pos 0.0 2.6 0.0
+    radius 1.12
+    height 5.5
+    rot 90.0 0.0 0.0
+    op smooth_subtract 0.18
+    albedo 0.94
+}
+
+# Tilted obsidian flying buttress capsules
+capsule {
+    pos -1.85 2.4 0.0
+    a 0.3 1.8 -0.4
+    b -0.3 -1.8 0.4
+    radius 0.24
+    rot 12.0 0.0 -16.0
+    op smooth_union 0.16
+    albedo 0.22
+}
+
+capsule {
+    pos 1.85 2.4 0.0
+    a -0.3 1.8 0.4
+    b 0.3 -1.8 -0.4
+    radius 0.24
+    rot -12.0 0.0 16.0
+    op smooth_union 0.16
+    albedo 0.22
+}
+
+# Crown cone spire & floating glowing core orb
+cone {
+    pos 0.0 5.9 0.0
+    radius 0.85
+    height 2.1
+    op smooth_union 0.14
+    albedo 0.98
+}
+
+sphere {
+    pos 0.0 2.6 0.0
+    radius 0.56
+    op union
+    albedo 1.0
+}
+
+shot approach {
+    duration 4.0
+    camera walk
+    pos 0.0 1.65 13.5
+    target 0.0 2.2 0.0
+    speed 1.85
+    bob 0.06
+    sway 0.20
+    fov 60.0
+    transition cut
+}
+
+shot low_angle_cut {
+    duration 3.0
+    camera static
+    pos -3.2 0.95 4.8
+    target 0.0 3.2 0.0
+    fov 50.0
+    transition cut
+}
+
+shot summit_orbit {
+    duration 5.0
+    camera orbit
+    pos 4.5 3.1 4.5
+    target 0.0 2.6 0.0
+    radius 6.4
+    speed 1.1
+    bob 0.18
+    fov 54.0
+    transition dissolve
+    transition_secs 1.0
+}

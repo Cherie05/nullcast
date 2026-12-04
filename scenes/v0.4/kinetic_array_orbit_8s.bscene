@@ -1,0 +1,120 @@
+# kinetic_array_orbit_8s.bscene (Engine v0.4.0+)
+# Seamless 8-second orbital showcase inside an infinite 2D modular `repeat` obelisk courtyard
+# surrounding a helically rotated stepped brutalist core monument.
+
+render {
+    width 128
+    height 36
+    fps 30
+    duration 8.0
+    loop true
+    dither blue
+    hysteresis 0.06
+    reproject true
+    max_steps 96
+    max_dist 76.0
+}
+
+camera {
+    path orbit
+    pos 0.0 2.45 6.4
+    target 0.0 2.10 0.0
+    radius 6.4
+    speed 1.0
+    bob 0.22
+    fov 58.0
+}
+
+light {
+    dir 0.48 0.72 0.50
+    fog_density 0.020
+    fog_bias 0.04
+    ambient 0.16
+    shadow_softness 9.0
+    ao_strength 0.55
+    contrast 1.58
+}
+
+biome {
+    kind none
+}
+
+# Courtyard floor
+plane {
+    y 0.0
+    op union
+    albedo 0.58
+}
+
+# Infinite 2D checkerboard courtyard diamond obelisks outside orbit perimeter r=6.4 (placed at +-7, +-7)
+box {
+    pos 7.0 2.4 7.0
+    size 0.85 4.8 0.85
+    rot 0.0 45.0 0.0
+    round 0.04
+    repeat 14.0 0.0 14.0
+    op union
+    albedo 0.88
+}
+
+# Stepped dark courtyard dais
+box {
+    pos 0.0 0.22 0.0
+    size 3.6 0.44 3.6
+    rot 0.0 15.0 0.0
+    round 0.06
+    op union
+    albedo 0.22
+}
+
+# Helically twisted 3-tier slab stack (0 deg -> 30 deg -> 60 deg)
+box {
+    pos 0.0 1.05 0.0
+    size 2.1 1.15 1.35
+    rot 0.0 0.0 0.0
+    round 0.05
+    op smooth_union 0.14
+    albedo 0.90
+}
+
+box {
+    pos 0.0 2.15 0.0
+    size 1.9 1.15 1.25
+    rot 0.0 30.0 0.0
+    round 0.05
+    op smooth_union 0.14
+    albedo 0.94
+}
+
+box {
+    pos 0.0 3.25 0.0
+    size 1.7 1.15 1.15
+    rot 0.0 60.0 0.0
+    round 0.05
+    op smooth_union 0.14
+    albedo 0.98
+}
+
+# Spherical void carved cleanly out of the middle tier
+sphere {
+    pos 0.0 2.15 0.0
+    radius 0.86
+    op smooth_subtract 0.15
+    albedo 0.95
+}
+
+# Glowing levitating sphere + crown cone apex
+sphere {
+    pos 0.0 2.15 0.0
+    radius 0.42
+    op union
+    albedo 1.0
+}
+
+cone {
+    pos 0.0 4.55 0.0
+    radius 0.64
+    height 1.55
+    op smooth_union 0.12
+    albedo 0.96
+}

@@ -1,0 +1,135 @@
+# skyline_colonnade_loop_6s.bscene (Engine v0.4.0+)
+# Seamless infinite open-sky brutalist colonnade using modular `repeat`, Euler `rot`,
+# `smooth_subtract` carved oculus keystones, `biome none` + `CameraPath::Tunnel`, and 3D reprojection.
+
+render {
+    width 128
+    height 36
+    fps 30
+    duration 6.0
+    loop true
+    dither blue
+    hysteresis 0.06
+    reproject true
+    max_steps 96
+    max_dist 72.0
+}
+
+camera {
+    path tunnel
+    pos 0.0 1.65 0.0
+    target 0.0 1.60 -6.0
+    speed 3.0
+    bob 0.04
+    sway 0.22
+    fov 62.0
+}
+
+light {
+    dir 0.42 0.74 0.52
+    fog_density 0.024
+    fog_bias 0.04
+    ambient 0.16
+    shadow_softness 8.0
+    ao_strength 0.55
+    contrast 1.58
+}
+
+biome {
+    kind none
+    cell_size 6.0
+}
+
+# Sunlit travertine walkway plane
+plane {
+    y 0.0
+    op union
+    albedo 0.64
+}
+
+# Fluted repeating pillars & dark plinth bases along Z
+box {
+    pos -2.9 0.28 -3.0
+    size 1.15 0.56 1.15
+    round 0.04
+    repeat 0.0 0.0 6.0
+    op union
+    albedo 0.20
+}
+
+box {
+    pos 2.9 0.28 -3.0
+    size 1.15 0.56 1.15
+    round 0.04
+    repeat 0.0 0.0 6.0
+    op union
+    albedo 0.20
+}
+
+cylinder {
+    pos -2.9 2.35 -3.0
+    radius 0.42
+    height 4.1
+    repeat 0.0 0.0 6.0
+    op smooth_union 0.14
+    albedo 0.94
+}
+
+cylinder {
+    pos 2.9 2.35 -3.0
+    radius 0.42
+    height 4.1
+    repeat 0.0 0.0 6.0
+    op smooth_union 0.14
+    albedo 0.94
+}
+
+# Tilted diagonal flying-buttress ribs (Euler rot) framing crisp architectural bays
+box {
+    pos -1.95 4.05 -3.0
+    size 0.40 2.4 0.40
+    rot 0.0 0.0 -32.0
+    round 0.04
+    repeat 0.0 0.0 6.0
+    op smooth_union 0.14
+    albedo 0.96
+}
+
+box {
+    pos 1.95 4.05 -3.0
+    size 0.40 2.4 0.40
+    rot 0.0 0.0 32.0
+    round 0.04
+    repeat 0.0 0.0 6.0
+    op smooth_union 0.14
+    albedo 0.96
+}
+
+# Crown keystone lintel with carved cylindrical oculus portal facing down Z
+box {
+    pos 0.0 4.85 -3.0
+    size 2.8 0.72 0.48
+    round 0.05
+    repeat 0.0 0.0 6.0
+    op smooth_union 0.12
+    albedo 0.98
+}
+
+cylinder {
+    pos 0.0 4.85 -3.0
+    radius 0.54
+    height 1.2
+    rot 90.0 0.0 0.0
+    repeat 0.0 0.0 6.0
+    op smooth_subtract 0.10
+    albedo 0.98
+}
+
+# Suspended incandescent core spheres under each oculus arch
+sphere {
+    pos 0.0 2.95 -3.0
+    radius 0.36
+    repeat 0.0 0.0 6.0
+    op union
+    albedo 1.0
+}

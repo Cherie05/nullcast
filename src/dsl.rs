@@ -1355,11 +1355,14 @@ mod tests {
     #[test]
     fn canonical_scenes_remain_backward_compatible() {
         for name in [
-            "scenes/forest_walk_30s.bscene",
-            "scenes/loop_rain_4s.bscene",
-            "scenes/loop_tunnel_4s.bscene",
-            "scenes/monolith_orbit_10s.bscene",
-            "scenes/forest_short_film_20s.bscene",
+            "scenes/v0.1/forest_walk_30s.bscene",
+            "scenes/v0.1/loop_rain_4s.bscene",
+            "scenes/v0.1/loop_tunnel_4s.bscene",
+            "scenes/v0.1/monolith_orbit_10s.bscene",
+            "scenes/v0.2/forest_short_film_20s.bscene",
+            "scenes/v0.4/skyline_colonnade_loop_6s.bscene",
+            "scenes/v0.4/citadel_short_film_12s.bscene",
+            "scenes/v0.4/kinetic_array_orbit_8s.bscene",
         ] {
             let spec = load_scene_file(Path::new(name)).expect(name);
             assert!(spec.frame_count() >= 1);

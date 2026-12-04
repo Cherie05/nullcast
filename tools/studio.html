@@ -331,7 +331,7 @@
     <textarea id="sourceOut" readonly></textarea>
     <div style="font-size:11px;color:var(--muted);">
       Run locally:<br>
-      <code id="cliSample">./target/release/bitframe live scenes/forest_walk_30s.bscene --mode bin</code>
+      <code id="cliSample">./target/release/bitframe live scenes/v0.1/forest_walk_30s.bscene --mode bin</code>
     </div>
   </div>
 </main>
@@ -893,7 +893,7 @@
   function updateAll() {
     validateState();
     $("sourceOut").value = buildBsceneText();
-    $("cliSample").textContent = `./target/release/bitframe live ${state.name || "scene.bscene"} --mode bin`;
+    $("cliSample").textContent = `./target/release/bitframe live scenes/v0.1/${state.name || "scene.bscene"} --mode bin`;
     syncWasmScene();
     drawPreviews();
   }
