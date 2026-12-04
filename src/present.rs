@@ -1,7 +1,12 @@
-use std::io::{self, IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::io::IsTerminal;
+use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::{PresentMode, Result, SyncMode};
@@ -12,6 +17,7 @@ const ALT_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J";
 const ALT_EXIT: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
 const KITTY_DELETE_ID1: &[u8] = b"\x1b_Ga=d,d=i,i=1\x1b\\";
 
+#[cfg(unix)]
 static SAVED_STTY: Mutex<Option<String>> = Mutex::new(None);
 
 /// Detect whether DEC Mode 2026 synchronized brackets should be emitted.

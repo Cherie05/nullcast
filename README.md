@@ -39,7 +39,8 @@
   - `half`: `1×2` half-blocks (` `, `▀`, `▄`, `█`)
   - `sixel`: VT340/XTerm 2-color monochrome DCS Sixel with 6-row RLE bands
   - `kitty`: chunked Base64 Kitty graphics APC (`f=24`, `a=T`, `i=1`)
-- **Offline Scene & Camera Studio ([`tools/studio.html`](tools/studio.html)):** Single-file, zero-dependency light-themed visual `.bscene` editor and XZ/ZY trajectory previewer.
+- **Offline Scene & WASM Browser Studio ([`tools/studio.html`](tools/studio.html), `wasm/`):** Single-file, zero-dependency visual `.bscene` editor featuring live in-browser 1-bit rendering via a pure-Rust `wasm32-unknown-unknown` core (`./scripts/build-wasm.sh` -> `tools/bitframe.wasm`), offline file picker support for `file://`, and automatic XZ/ZY JS fallback preview.
+- **External Ingest & Unix Pipe Streaming (`src/ingest.rs`):** Quantizes `.pgm`/`.ppm` sequences or live `stdin` (`P5`/`P6`/`--raw-gray`, e.g. from `ffmpeg`) directly into `.bvid` (`-o -` stdout / `-` stdin piping across `bake`, `play`, `ingest`, and `inspect-bvid`).
 
 ---
 
@@ -91,6 +92,15 @@ Build with the cgroup-capped low-RAM wrapper (or `CARGO_BUILD_JOBS=2`):
 # Export a 1-bit animated GIF directly (zero external tools, O(1) RAM)
 ./target/release/bitframe export scenes/loop_rain_4s.bscene -o rain.gif --scale 2 --loop
 
+# Stream bake -> stdin inspect / pipe playback in O(1) memory
+./target/release/bitframe bake scenes/loop_rain_4s.bscene -o - | ./target/release/bitframe inspect-bvid -
+
+# Ingest Netpbm (.pgm/.ppm) frames or piped ffmpeg video into 1-bit .bvid
+./target/release/bitframe ingest ./frames_pgm -o clip.bvid --fps 24 --dither blue
+
+# Build optional offline WASM engine for tools/studio.html
+./scripts/build-wasm.sh
+
 # Bake to streaming .bvid (v2 adaptive tile codec default, or --codec v1)
 ./target/release/bitframe bake scenes/forest_walk_30s.bscene -o forest.bvid
 
@@ -131,10 +141,10 @@ See [TESTING.md](TESTING.md) for the 4-tier verification suite, or run the full 
 ./bench.sh
 ```
 
-Or run only unit & integration tests:
+Or run workspace unit & integration tests (including codec hardening & WASM ABI):
 
 ```bash
-./scripts/safe-cargo.sh test -- --test-threads=2
+./scripts/safe-cargo.sh test --workspace -- --test-threads=2
 ```
 
 ---
@@ -147,20 +157,25 @@ Cargo.toml                 # Zero external dependencies; thin LTO release profil
 assets/                    # Rendered GIFs & terminal mode demo image for README
 src/
   lib.rs                   # #![forbid(unsafe_code)], shared errors & modes
-  main.rs                  # CLI subcommands (live, bake, play, inspect, bench)
+  main.rs                  # CLI (live, watch, bake, play, ingest, export, inspect, inspect-bvid, bench)
   math.rs                  # Vec3, Aabb, CameraBasis, integer hashes, loop phase
-  dsl.rs                   # .bscene parser, ceilings, path traversal checks
+  dsl.rs                   # .bscene parser, timelines, ceilings, path checks
   sdf.rs                   # Analytic SDFs, CSG, 3x3 seam-free infinite biomes
   accel.rs                 # Contiguous pre-order FlatBvh + scene compiler
-  render.rs                # Work-stealing tile renderer, sphere tracer, camera rigs
+  render.rs                # Work-stealing tile renderer, temporal reprojection, rigs
   quantize.rs              # 64x64 blue-noise + Bayer LUTs, hysteresis, SWAR u64
-  codec.rs                 # Streaming .bvid RLE/XOR codec, seek table, PBM, SHA-256
+  codec.rs                 # Streaming .bvid v1/v2 codec, BVIX seek table, hardened decoder
+  ingest.rs                # Streaming P5/P6 Netpbm & raw-gray frame ingest to .bvid
   gif.rs                   # Pure-Rust streaming GIF89a + binary LZW exporter
-  present.rs               # DEC Mode 2026 presenter, dirty-row diff, raw TTY input
+  present.rs               # Mux-aware DEC 2026 presenter (bin/braille/half/sixel/kitty)
+tests/
+  codec_hardening.rs       # Adversarial & mutation tests for untrusted .bvid streams
+wasm/                      # Zero-dependency cdylib WebAssembly engine for tools/studio.html
 scenes/                    # 5 canonical .bscene scenes (including multi-shot short film)
-tools/studio.html          # Zero-dependency offline .bscene visual editor
+tools/studio.html          # Zero-dependency offline .bscene & WASM 1-bit pixel studio
 install.sh / install.ps1   # SHA-256 verified prebuilt binary installers
 scripts/safe-cargo.sh      # Low-RAM cgroup-capped cargo wrapper
+scripts/build-wasm.sh      # Builds tools/bitframe.wasm (when wasm32 target installed)
 LICENSE                    # MIT License
 COMMANDS.md                # Full CLI & multi-shot .bscene reference
 TESTING.md                 # 4-tier testing & visual defect catalogue

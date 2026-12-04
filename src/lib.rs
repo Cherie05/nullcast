@@ -7,6 +7,7 @@ pub mod accel;
 pub mod codec;
 pub mod dsl;
 pub mod gif;
+pub mod ingest;
 pub mod math;
 pub mod present;
 pub mod quantize;

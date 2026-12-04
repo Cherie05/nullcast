@@ -11,11 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitframe::accel::SceneAccel;
 use bitframe::codec::{
-    bake_scene_to_bvid_with, pack_diagnostic_bayer, sha256_file, write_pbm_p4, BvidReader,
-    BVID_MAGIC,
+    bake_scene_to_bvid_with, bake_scene_to_writer_with, inspect_bvid_file, inspect_bvid_stream,
+    pack_diagnostic_bayer, sha256_file, write_pbm_p4, BvidReader, BvidStreamReader, BVID_MAGIC,
 };
-use bitframe::dsl::{load_scene_file, validate_output_path, SceneSpec};
+use bitframe::dsl::{load_scene_file, validate_output_path, DitherKind, SceneSpec};
 use bitframe::gif::GifWriter;
+use bitframe::ingest::{ingest_dir_to_path_or_stdout, ingest_stream_to_path_or_stdout, IngestConfig};
 use bitframe::present::{
     detect_sync_support, restore_stty_if_saved, spawn_input_listener, FramePacer, InputEvent,
     Presenter, RawInputGuard, TerminalGuard,
@@ -28,7 +29,7 @@ use bitframe::{
 
 const SPEEDS: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Command {
     Live {
         scene: PathBuf,
@@ -66,6 +67,14 @@ enum Command {
         frame: u32,
         out_dir: PathBuf,
     },
+    InspectBvid {
+        input: PathBuf,
+    },
+    Ingest {
+        input: PathBuf,
+        out: PathBuf,
+        config: IngestConfig,
+    },
     Bench {
         scene: PathBuf,
     },
@@ -80,13 +89,21 @@ bitframe - CPU-only 1-bit procedural SDF scene and streaming video engine
 USAGE:
     bitframe live <scene.bscene> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
     bitframe watch <scene.bscene> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
-    bitframe bake <scene.bscene> -o <out.bvid> [--codec v2|v1] [--reproject on|off] [--threads|-t N] [--width W] [--height H] [--fps N]
-    bitframe play <in.bvid> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--loop]
+    bitframe bake <scene.bscene> -o <out.bvid|-> [--codec v2|v1] [--reproject on|off] [--threads|-t N] [--width W] [--height H] [--fps N]
+    bitframe play <in.bvid|-> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--loop]
+    bitframe ingest <frames_dir|-> -o <out.bvid|-> [--fps N] [--width W --height H] [--frames N] [--dither blue|bayer] [--codec v2|v1] [--hysteresis F] [--contrast F] [--raw-gray] [--loop]
     bitframe export <in.bvid|scene.bscene> -o <out.gif> [--scale 1|2|3] [--loop] [--threads|-t N]
     bitframe inspect <scene.bscene> --frame F --out-dir <dir>
+    bitframe inspect-bvid <in.bvid|->
     bitframe bench <scene.bscene>
 "
     );
+}
+
+fn parse_f32_arg(flag: &str, val: Option<String>) -> Result<f32> {
+    let raw = parse_string_arg(flag, val)?;
+    raw.parse::<f32>()
+        .map_err(|_| Error::Cli(format!("invalid float '{raw}' for {flag}")))
 }
 
 fn parse_u32_arg(flag: &str, val: Option<String>) -> Result<u32> {
@@ -229,7 +246,7 @@ where
             }
 
             let scene = scene.ok_or_else(|| Error::Cli("bake requires <scene.bscene>".into()))?;
-            let out = out.ok_or_else(|| Error::Cli("bake requires -o <out.bvid>".into()))?;
+            let out = out.ok_or_else(|| Error::Cli("bake requires -o <out.bvid|->".into()))?;
             Ok(Command::Bake {
                 scene,
                 out,
@@ -254,7 +271,7 @@ where
                         sync = SyncMode::parse(&v)?;
                     }
                     "--loop" => loop_flag = true,
-                    _ if arg.starts_with('-') => {
+                    _ if arg.starts_with('-') && arg != "-" => {
                         return Err(Error::Cli(format!("unknown flag '{arg}' for play")));
                     }
                     _ => {
@@ -266,13 +283,69 @@ where
                 }
             }
 
-            let input = input.ok_or_else(|| Error::Cli("play requires <in.bvid>".into()))?;
+            let input = input.ok_or_else(|| Error::Cli("play requires <in.bvid|->".into()))?;
             Ok(Command::Play {
                 input,
                 mode,
                 sync,
                 loop_flag,
             })
+        }
+        "ingest" => {
+            let mut input: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut config = IngestConfig::default();
+
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-o" | "--out" => {
+                        out = Some(PathBuf::from(parse_string_arg(&arg, args.next())?));
+                    }
+                    "--fps" => config.fps = parse_u32_arg("--fps", args.next())?,
+                    "--width" => config.width = Some(parse_u32_arg("--width", args.next())?),
+                    "--height" => config.height = Some(parse_u32_arg("--height", args.next())?),
+                    "--frames" => config.frames = Some(parse_u32_arg("--frames", args.next())?),
+                    "--dither" => {
+                        let v = parse_string_arg("--dither", args.next())?;
+                        config.dither = match v.as_str() {
+                            "blue" => DitherKind::Blue,
+                            "bayer" => DitherKind::Bayer,
+                            _ => {
+                                return Err(Error::Cli(format!(
+                                    "unknown dither '{v}' (expected blue|bayer)"
+                                )));
+                            }
+                        };
+                    }
+                    "--codec" => {
+                        let v = parse_string_arg("--codec", args.next())?;
+                        config.codec = CodecVersion::parse(&v)?;
+                    }
+                    "--hysteresis" => {
+                        config.hysteresis = parse_f32_arg("--hysteresis", args.next())?;
+                    }
+                    "--contrast" => {
+                        config.contrast = parse_f32_arg("--contrast", args.next())?;
+                    }
+                    "--raw-gray" => config.raw_gray = true,
+                    "--loop" => config.looping = true,
+                    _ if arg.starts_with('-') && arg != "-" => {
+                        return Err(Error::Cli(format!("unknown flag '{arg}' for ingest")));
+                    }
+                    _ => {
+                        if input.is_some() {
+                            return Err(Error::Cli(format!("unexpected positional arg '{arg}'")));
+                        }
+                        input = Some(PathBuf::from(arg));
+                    }
+                }
+            }
+
+            let input =
+                input.ok_or_else(|| Error::Cli("ingest requires <frames_dir|->".into()))?;
+            let out = out.ok_or_else(|| Error::Cli("ingest requires -o <out.bvid|->".into()))?;
+            config.validate()?;
+            Ok(Command::Ingest { input, out, config })
         }
         "export" => {
             let mut input: Option<PathBuf> = None;
@@ -347,6 +420,21 @@ where
                 frame,
                 out_dir,
             })
+        }
+        "inspect-bvid" => {
+            let mut input: Option<PathBuf> = None;
+            for arg in args {
+                if arg.starts_with('-') && arg != "-" {
+                    return Err(Error::Cli(format!("unknown flag '{arg}' for inspect-bvid")));
+                }
+                if input.is_some() {
+                    return Err(Error::Cli(format!("unexpected positional arg '{arg}'")));
+                }
+                input = Some(PathBuf::from(arg));
+            }
+            let input =
+                input.ok_or_else(|| Error::Cli("inspect-bvid requires <in.bvid|->".into()))?;
+            Ok(Command::InspectBvid { input })
         }
         "bench" => {
             let mut scene: Option<PathBuf> = None;
@@ -672,17 +760,25 @@ fn run(cmd: Command) -> Result<()> {
             codec,
             overrides,
         } => {
-            validate_output_path(&out)?;
+            let to_stdout = out.as_os_str() == "-";
+            if !to_stdout {
+                validate_output_path(&out)?;
+            }
             let mut spec = load_scene_file(&scene)?;
             spec.apply_overrides(&overrides)?;
             let threads = resolve_thread_count(overrides.threads);
             let t0 = Instant::now();
-            let stats = bake_scene_to_bvid_with(&spec, &out, threads, codec)?;
+            let stats = if to_stdout {
+                let stdout = io::stdout();
+                bake_scene_to_writer_with(&spec, stdout.lock(), threads, codec)?
+            } else {
+                bake_scene_to_bvid_with(&spec, &out, threads, codec)?
+            };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            println!(
+            let msg = format!(
                 "baked {} -> {} ({}x{}, {} frames @ {} fps, {:.2} ms, {} bytes, {:.2}x compression)",
                 scene.display(),
-                out.display(),
+                if to_stdout { "stdout".to_string() } else { out.display().to_string() },
                 spec.render.width,
                 spec.render.height,
                 spec.frame_count(),
@@ -691,6 +787,11 @@ fn run(cmd: Command) -> Result<()> {
                 stats.total_bytes,
                 stats.compression_ratio
             );
+            if to_stdout {
+                eprintln!("{msg}");
+            } else {
+                println!("{msg}");
+            }
             Ok(())
         }
         Command::Play {
@@ -699,6 +800,33 @@ fn run(cmd: Command) -> Result<()> {
             sync,
             loop_flag,
         } => {
+            if input.as_os_str() == "-" {
+                if loop_flag {
+                    return Err(Error::Cli(
+                        "play - cannot --loop a non-seekable stdin stream".into(),
+                    ));
+                }
+                let mut stream = BvidStreamReader::from_reader(io::stdin())?;
+                let header = stream.header;
+                let words = header.frame_words();
+                let mut prev = vec![0u64; words];
+                let mut curr = vec![0u64; words];
+
+                let sync_enabled = detect_sync_support(sync);
+                install_panic_terminal_restore();
+                let _guard = TerminalGuard::enter_with_kitty(mode == PresentMode::Kitty)?;
+                let mut presenter =
+                    Presenter::new_with_sync(header.width, header.height, mode, sync_enabled);
+                let mut pacer = FramePacer::new(header.fps);
+
+                while stream.next_frame(&mut curr, &prev)?.is_some() {
+                    presenter.present_with_hud(&curr, None)?;
+                    std::mem::swap(&mut prev, &mut curr);
+                    pacer.pace();
+                }
+                return Ok(());
+            }
+
             let mut reader = BvidReader::open(&input)?;
             let header = reader.header;
             let looping = loop_flag;
@@ -971,6 +1099,72 @@ fn run(cmd: Command) -> Result<()> {
             );
             Ok(())
         }
+        Command::InspectBvid { input } => {
+            let report = if input.as_os_str() == "-" {
+                inspect_bvid_stream(io::stdin())?
+            } else {
+                inspect_bvid_file(&input)?
+            };
+            println!("version:     {}", report.header.version);
+            println!(
+                "geometry:    {}x{} @ {} fps ({} frames, loop={})",
+                report.header.width,
+                report.header.height,
+                report.header.fps,
+                report.header.frame_count,
+                report.header.looping()
+            );
+            println!(
+                "packets:     I={} P_v1={} P_v2={} RAW={} (interval={}, payload={} bytes)",
+                report.keyframe_count,
+                report.delta_v1_count,
+                report.delta_v2_count,
+                report.raw_count,
+                report.header.keyframe_interval,
+                report.payload_bytes
+            );
+            println!(
+                "seek_table:  {} ({} entries)",
+                if report.has_seek_table { "yes" } else { "no" },
+                report.seek_entries
+            );
+            println!("decoded_sha: {}", report.decoded_sha256);
+            Ok(())
+        }
+        Command::Ingest { input, out, config } => {
+            let to_stdout = out.as_os_str() == "-";
+            let t0 = Instant::now();
+            let stats = if input.as_os_str() == "-" {
+                ingest_stream_to_path_or_stdout(io::stdin(), &out, to_stdout, &config)?
+            } else {
+                ingest_dir_to_path_or_stdout(&input, &out, to_stdout, &config)?
+            };
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let msg = format!(
+                "ingested {} -> {} ({} frames @ {} fps, {:.2} ms, {} bytes, {:.2}x compression)",
+                if input.as_os_str() == "-" {
+                    "stdin".to_string()
+                } else {
+                    input.display().to_string()
+                },
+                if to_stdout {
+                    "stdout".to_string()
+                } else {
+                    out.display().to_string()
+                },
+                stats.keyframe_count + stats.delta_count,
+                config.fps,
+                elapsed_ms,
+                stats.total_bytes,
+                stats.compression_ratio
+            );
+            if to_stdout {
+                eprintln!("{msg}");
+            } else {
+                println!("{msg}");
+            }
+            Ok(())
+        }
         Command::Bench { scene } => {
             let spec = load_scene_file(&scene)?;
             let accel = SceneAccel::compile(&spec);
@@ -1227,6 +1421,57 @@ mod tests {
         ]))
         .expect("parse inspect");
         assert!(matches!(inspect, Command::Inspect { frame: 12, .. }));
+
+        let pipe_bake =
+            parse_args(args(&["bake", "a.bscene", "-o", "-"])).expect("parse bake stdout");
+        assert!(matches!(pipe_bake, Command::Bake { ref out, .. } if out == Path::new("-")));
+
+        let pipe_play = parse_args(args(&["play", "-", "--mode", "bin"])).expect("parse play stdin");
+        assert!(
+            matches!(pipe_play, Command::Play { ref input, .. } if input == Path::new("-"))
+        );
+
+        let pipe_inspect =
+            parse_args(args(&["inspect-bvid", "-"])).expect("parse inspect-bvid stdin");
+        assert!(
+            matches!(pipe_inspect, Command::InspectBvid { ref input } if input == Path::new("-"))
+        );
+
+        let ingest = parse_args(args(&[
+            "ingest",
+            "-",
+            "-o",
+            "-",
+            "--raw-gray",
+            "--width",
+            "128",
+            "--height",
+            "36",
+            "--fps",
+            "24",
+            "--dither",
+            "bayer",
+            "--codec",
+            "v1",
+            "--contrast",
+            "1.4",
+        ]))
+        .expect("parse ingest stdin/stdout");
+        assert!(matches!(
+            ingest,
+            Command::Ingest {
+                ref input,
+                ref out,
+                config: IngestConfig {
+                    fps: 24,
+                    width: Some(128),
+                    height: Some(36),
+                    raw_gray: true,
+                    codec: CodecVersion::V1,
+                    ..
+                }
+            } if input == Path::new("-") && out == Path::new("-")
+        ));
     }
 
     #[test]
@@ -1235,6 +1480,8 @@ mod tests {
         assert!(parse_args(args(&["export", "a.bscene"])).is_err());
         assert!(parse_args(args(&["inspect", "a.bscene", "--frame", "0"])).is_err());
         assert!(parse_args(args(&["play", "a.bvid", "--mode", "bad"])).is_err());
+        assert!(parse_args(args(&["ingest", "-", "-o", "out.bvid", "--raw-gray"])).is_err());
+        assert!(parse_args(args(&["inspect-bvid"])).is_err());
     }
 
     #[test]

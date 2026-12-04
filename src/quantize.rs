@@ -269,16 +269,20 @@ pub fn quantize_tile_reprojected(
     }
 }
 
-/// Quantize a full float frame (used by `inspect` diagnostic pass).
-pub fn quantize_full_frame(
-    spec: &SceneSpec,
+/// Quantize a full normalized `[0.0, 1.0]` luma frame into an existing packed `u64` buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_luma_into(
+    width: u32,
+    height: u32,
+    dither: crate::dsl::DitherKind,
+    hysteresis: f32,
     luma: &[f32],
     prev_bits: Option<&[u64]>,
-) -> Vec<u64> {
-    let w = spec.render.width as usize;
-    let h = spec.render.height as usize;
+    out: &mut [u64],
+) {
+    let w = width as usize;
+    let h = height as usize;
     let stride_words = w / TILE_W;
-    let mut out = vec![0u64; stride_words * h];
     let has_prev = prev_bits.is_some();
 
     for y in 0..h {
@@ -289,16 +293,29 @@ pub fn quantize_full_frame(
             let row_slice: &[f32; TILE_W] = (&luma[y * w + x0..y * w + x0 + TILE_W])
                 .try_into()
                 .expect("width is multiple of 64");
-            out[word_idx] = quantize_row_swar(
-                row_slice,
-                y,
-                spec.render.dither,
-                spec.render.hysteresis,
-                has_prev,
-                prev_word,
-            );
+            out[word_idx] =
+                quantize_row_swar(row_slice, y, dither, hysteresis, has_prev, prev_word);
         }
     }
+}
+
+/// Quantize a full float frame (used by `inspect` diagnostic pass).
+pub fn quantize_full_frame(
+    spec: &SceneSpec,
+    luma: &[f32],
+    prev_bits: Option<&[u64]>,
+) -> Vec<u64> {
+    let stride_words = (spec.render.width as usize) / TILE_W;
+    let mut out = vec![0u64; stride_words * (spec.render.height as usize)];
+    quantize_luma_into(
+        spec.render.width,
+        spec.render.height,
+        spec.render.dither,
+        spec.render.hysteresis,
+        luma,
+        prev_bits,
+        &mut out,
+    );
     out
 }
 

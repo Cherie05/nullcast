@@ -19,9 +19,9 @@ jobs:
         with:
           components: clippy
       - name: Check clippy lints
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Run test suite
-        run: cargo test -- --test-threads=2
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace test suite (including codec hardening & wasm ABI)
+        run: cargo test --workspace -- --test-threads=2
       - name: Build release binary
         run: cargo build --release
       - name: Verify determinism and loop parity

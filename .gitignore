@@ -6,6 +6,7 @@
 *.bvid
 *.pbm
 *.tmp
+tools/bitframe.wasm
 
 # OS / editor noise
 .DS_Store

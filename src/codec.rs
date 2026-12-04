@@ -491,77 +491,58 @@ impl<W: Write> BvidWriter<W> {
     }
 }
 
-/// Streaming O(1)-RAM `.bvid` reader with O(1) trailing keyframe seek table.
-pub struct BvidReader {
-    reader: BufReader<File>,
+/// Streaming O(1)-RAM `.bvid` sequential decoder works on any `Read` (files or stdin pipes).
+pub struct BvidStreamReader<R: Read> {
+    reader: BufReader<R>,
     pub header: BvidHeader,
-    pub seek_table: Vec<SeekEntry>,
     next_frame_idx: u32,
+    require_keyframe: bool,
     raw_buf: Vec<u8>,
     comp_buf: Vec<u8>,
 }
 
-impl BvidReader {
-    pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
-        let file_len = file.metadata()?.len();
-        if file_len < BVID_HEADER_SIZE as u64 {
-            return Err(Error::Codec("truncated .bvid file".into()));
-        }
+/// Summary produced by `inspect-bvid` across all frames of a `.bvid` file or stdin stream.
+#[derive(Debug, Clone)]
+pub struct BvidInspectReport {
+    pub header: BvidHeader,
+    pub keyframe_count: u32,
+    pub delta_v1_count: u32,
+    pub delta_v2_count: u32,
+    pub raw_count: u32,
+    pub payload_bytes: u64,
+    pub has_seek_table: bool,
+    pub seek_entries: usize,
+    pub decoded_sha256: String,
+}
 
-        let mut reader = BufReader::new(file);
+impl<R: Read> BvidStreamReader<R> {
+    pub fn from_reader(inner: R) -> Result<Self> {
+        let mut reader = BufReader::new(inner);
         let mut hdr_bytes = [0u8; BVID_HEADER_SIZE];
         reader.read_exact(&mut hdr_bytes)?;
         let header = BvidHeader::from_bytes(&hdr_bytes)?;
-
-        let mut seek_table = Vec::new();
-        if file_len >= (BVID_HEADER_SIZE as u64) + 16 {
-            reader.seek(SeekFrom::End(-16))?;
-            let mut footer = [0u8; 16];
-            reader.read_exact(&mut footer)?;
-            if &footer[12..16] == BVIX_MAGIC {
-                let table_off = u64::from_le_bytes(footer[0..8].try_into().unwrap());
-                let count = u32::from_le_bytes(footer[8..12].try_into().unwrap()) as usize;
-                let expected_end = table_off.saturating_add((count as u64) * 12);
-                if table_off >= BVID_HEADER_SIZE as u64
-                    && expected_end == file_len - 16
-                    && count <= (MAX_FRAMES as usize) + 1
-                {
-                    reader.seek(SeekFrom::Start(table_off))?;
-                    seek_table.reserve(count);
-                    let mut rec = [0u8; 12];
-                    for _ in 0..count {
-                        reader.read_exact(&mut rec)?;
-                        let frame_index = u32::from_le_bytes(rec[0..4].try_into().unwrap());
-                        let byte_offset = u64::from_le_bytes(rec[4..12].try_into().unwrap());
-                        seek_table.push(SeekEntry {
-                            frame_index,
-                            byte_offset,
-                        });
-                    }
-                }
-            }
-        }
-
-        reader.seek(SeekFrom::Start(BVID_HEADER_SIZE as u64))?;
         let raw_len = header.raw_frame_bytes();
+        let max_v2 = header.max_v2_raw_bytes();
         Ok(Self {
             reader,
             header,
-            seek_table,
             next_frame_idx: 0,
+            require_keyframe: true,
             raw_buf: Vec::with_capacity(raw_len),
-            comp_buf: Vec::with_capacity(raw_len + 64),
+            comp_buf: Vec::with_capacity(raw_len.max(max_v2) + 64),
         })
     }
 
-    pub fn rewind(&mut self) -> Result<()> {
-        self.reader.seek(SeekFrom::Start(BVID_HEADER_SIZE as u64))?;
-        self.next_frame_idx = 0;
-        Ok(())
+    pub fn next_frame(&mut self, curr: &mut [u64], prev: &[u64]) -> Result<Option<u32>> {
+        self.next_frame_meta(curr, prev)
+            .map(|opt| opt.map(|(idx, _, _)| idx))
     }
 
-    pub fn next_frame(&mut self, curr: &mut [u64], prev: &[u64]) -> Result<Option<u32>> {
+    fn next_frame_meta(
+        &mut self,
+        curr: &mut [u64],
+        prev: &[u64],
+    ) -> Result<Option<(u32, u8, usize)>> {
         if self.next_frame_idx >= self.header.frame_count {
             return Ok(None);
         }
@@ -577,8 +558,9 @@ impl BvidReader {
         let raw_len = self.header.raw_frame_bytes();
         let max_payload = raw_len
             .max(self.header.max_v2_raw_bytes())
-            .saturating_mul(2)
-            .saturating_add(1024);
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(1024))
+            .ok_or_else(|| Error::Codec("packet payload ceiling overflow".into()))?;
         if payload_len > max_payload {
             return Err(Error::Codec(format!(
                 "packet payload_len {} exceeds max {}",
@@ -610,8 +592,10 @@ impl BvidReader {
                 }
             }
             PACKET_P => {
-                if self.next_frame_idx == 0 {
-                    return Err(Error::Codec("frame 0 cannot be a delta packet".into()));
+                if self.next_frame_idx == 0 || self.require_keyframe {
+                    return Err(Error::Codec(
+                        "delta packet invalid without preceding keyframe".into(),
+                    ));
                 }
                 decompress_rle(&self.comp_buf, raw_len, &mut self.raw_buf)?;
                 for i in 0..words {
@@ -620,8 +604,13 @@ impl BvidReader {
                 }
             }
             PACKET_P_V2 => {
-                if self.next_frame_idx == 0 {
-                    return Err(Error::Codec("frame 0 cannot be a v2 delta packet".into()));
+                if self.header.version < BVID_VERSION_V2 {
+                    return Err(Error::Codec("v2 delta packet in v1 .bvid stream".into()));
+                }
+                if self.next_frame_idx == 0 || self.require_keyframe {
+                    return Err(Error::Codec(
+                        "v2 delta packet invalid without preceding keyframe".into(),
+                    ));
                 }
                 let max_v2 = self.header.max_v2_raw_bytes();
                 decompress_rle_bounded(&self.comp_buf, max_v2, &mut self.raw_buf)?;
@@ -631,7 +620,9 @@ impl BvidReader {
                 }
                 let tiles_x = self.header.tiles_x();
                 let tiles_y = self.header.tiles_y();
-                let num_tiles = tiles_x * tiles_y;
+                let num_tiles = tiles_x
+                    .checked_mul(tiles_y)
+                    .ok_or_else(|| Error::Codec("v2 tile count overflow".into()))?;
                 let stride_words = self.header.stride_words();
                 let height = self.header.height as usize;
 
@@ -647,8 +638,9 @@ impl BvidReader {
                         return Err(Error::Codec("corrupt trailing bits in v2 tile mask".into()));
                     }
                 }
-                let expected_v2_len = mask_bytes
-                    .checked_add(changed_count.saturating_mul(8))
+                let expected_v2_len = changed_count
+                    .checked_mul(8)
+                    .and_then(|v| mask_bytes.checked_add(v))
                     .ok_or_else(|| Error::Codec("v2 tile size overflow".into()))?;
                 if self.raw_buf.len() != expected_v2_len {
                     return Err(Error::Codec(format!(
@@ -685,7 +677,112 @@ impl BvidReader {
 
         let decoded_idx = self.next_frame_idx;
         self.next_frame_idx += 1;
-        Ok(Some(decoded_idx))
+        self.require_keyframe = false;
+        Ok(Some((decoded_idx, pkt_type, payload_len)))
+    }
+}
+
+/// Streaming O(1)-RAM `.bvid` file reader with validated O(1) trailing keyframe seek table.
+pub struct BvidReader {
+    stream: BvidStreamReader<File>,
+    pub header: BvidHeader,
+    pub seek_table: Vec<SeekEntry>,
+}
+
+impl BvidReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < BVID_HEADER_SIZE as u64 {
+            return Err(Error::Codec("truncated .bvid file".into()));
+        }
+
+        let mut hdr_bytes = [0u8; BVID_HEADER_SIZE];
+        file.read_exact(&mut hdr_bytes)?;
+        let header = BvidHeader::from_bytes(&hdr_bytes)?;
+
+        let mut seek_table: Vec<SeekEntry> = Vec::new();
+        if file_len >= (BVID_HEADER_SIZE as u64) + 16 {
+            file.seek(SeekFrom::End(-16))?;
+            let mut footer = [0u8; 16];
+            file.read_exact(&mut footer)?;
+            if &footer[12..16] == BVIX_MAGIC {
+                let table_off = u64::from_le_bytes(footer[0..8].try_into().unwrap());
+                let count = u32::from_le_bytes(footer[8..12].try_into().unwrap()) as usize;
+                let max_entries = (MAX_FRAMES as usize) + 1;
+                if count > max_entries {
+                    return Err(Error::Codec("BVIX seek table count exceeds limit".into()));
+                }
+                let table_bytes = (count as u64)
+                    .checked_mul(12)
+                    .ok_or_else(|| Error::Codec("BVIX seek table size overflow".into()))?;
+                let expected_end = table_off
+                    .checked_add(table_bytes)
+                    .ok_or_else(|| Error::Codec("BVIX seek table offset overflow".into()))?;
+                if table_off < BVID_HEADER_SIZE as u64 || expected_end != file_len - 16 {
+                    return Err(Error::Codec("invalid BVIX seek table bounds".into()));
+                }
+                file.seek(SeekFrom::Start(table_off))?;
+                seek_table.reserve(count);
+                let mut rec = [0u8; 12];
+                for i in 0..count {
+                    file.read_exact(&mut rec)?;
+                    let frame_index = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+                    let byte_offset = u64::from_le_bytes(rec[4..12].try_into().unwrap());
+                    if frame_index >= header.frame_count
+                        || byte_offset < BVID_HEADER_SIZE as u64
+                        || byte_offset.saturating_add(5) > table_off
+                    {
+                        return Err(Error::Codec("out-of-bounds BVIX seek entry".into()));
+                    }
+                    if frame_index == 0 && byte_offset != BVID_HEADER_SIZE as u64 {
+                        return Err(Error::Codec("BVIX frame 0 offset mismatch".into()));
+                    }
+                    if i > 0 {
+                        let prev_entry = seek_table[i - 1];
+                        if frame_index <= prev_entry.frame_index
+                            || byte_offset <= prev_entry.byte_offset
+                        {
+                            return Err(Error::Codec("non-monotonic BVIX seek entry".into()));
+                        }
+                    }
+                    seek_table.push(SeekEntry {
+                        frame_index,
+                        byte_offset,
+                    });
+                }
+            }
+        }
+
+        file.seek(SeekFrom::Start(BVID_HEADER_SIZE as u64))?;
+        let raw_len = header.raw_frame_bytes();
+        let max_v2 = header.max_v2_raw_bytes();
+        let stream = BvidStreamReader {
+            reader: BufReader::new(file),
+            header,
+            next_frame_idx: 0,
+            require_keyframe: true,
+            raw_buf: Vec::with_capacity(raw_len),
+            comp_buf: Vec::with_capacity(raw_len.max(max_v2) + 64),
+        };
+        Ok(Self {
+            stream,
+            header,
+            seek_table,
+        })
+    }
+
+    pub fn rewind(&mut self) -> Result<()> {
+        self.stream
+            .reader
+            .seek(SeekFrom::Start(BVID_HEADER_SIZE as u64))?;
+        self.stream.next_frame_idx = 0;
+        self.stream.require_keyframe = true;
+        Ok(())
+    }
+
+    pub fn next_frame(&mut self, curr: &mut [u64], prev: &[u64]) -> Result<Option<u32>> {
+        self.stream.next_frame(curr, prev)
     }
 
     /// Seek cleanly to any frame in `[0, frame_count)` using the trailing keyframe seek table.
@@ -706,8 +803,9 @@ impl BvidReader {
             .partition_point(|e| e.frame_index <= target_frame);
         if pos > 0 {
             let key = self.seek_table[pos - 1];
-            self.reader.seek(SeekFrom::Start(key.byte_offset))?;
-            self.next_frame_idx = key.frame_index;
+            self.stream.reader.seek(SeekFrom::Start(key.byte_offset))?;
+            self.stream.next_frame_idx = key.frame_index;
+            self.stream.require_keyframe = true;
         } else {
             self.rewind()?;
         }
@@ -722,6 +820,116 @@ impl BvidReader {
             prev.copy_from_slice(curr);
         }
     }
+}
+
+/// Inspect every frame in a sequential `.bvid` stream (`stdin` or file) in O(1) RAM.
+pub fn inspect_bvid_stream<R: Read>(inner: R) -> Result<BvidInspectReport> {
+    let mut stream = BvidStreamReader::from_reader(inner)?;
+    let header = stream.header;
+    let words = header.frame_words();
+    let mut prev = vec![0u64; words];
+    let mut curr = vec![0u64; words];
+    let mut hasher = Sha256::new();
+
+    let mut keyframe_count = 0u32;
+    let mut delta_v1_count = 0u32;
+    let mut delta_v2_count = 0u32;
+    let mut raw_count = 0u32;
+    let mut payload_bytes = 0u64;
+
+    while let Some((_, pkt_type, plen)) = stream.next_frame_meta(&mut curr, &prev)? {
+        match pkt_type {
+            PACKET_I => keyframe_count += 1,
+            PACKET_P => delta_v1_count += 1,
+            PACKET_P_V2 => delta_v2_count += 1,
+            PACKET_RAW => raw_count += 1,
+            _ => {}
+        }
+        payload_bytes = payload_bytes.saturating_add(plen as u64);
+        for &w in &curr {
+            hasher.update(&w.to_be_bytes());
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    Ok(BvidInspectReport {
+        header,
+        keyframe_count,
+        delta_v1_count,
+        delta_v2_count,
+        raw_count,
+        payload_bytes,
+        has_seek_table: false,
+        seek_entries: 0,
+        decoded_sha256: hasher.finalize_hex(),
+    })
+}
+
+/// Inspect a `.bvid` file on disk (verifying both the BVIX seek table and every frame payload).
+pub fn inspect_bvid_file(path: &Path) -> Result<BvidInspectReport> {
+    let mut reader = BvidReader::open(path)?;
+    let header = reader.header;
+    let has_seek_table = !reader.seek_table.is_empty();
+    let seek_entries = reader.seek_table.len();
+    let words = header.frame_words();
+    let mut prev = vec![0u64; words];
+    let mut curr = vec![0u64; words];
+    let mut hasher = Sha256::new();
+
+    let mut keyframe_count = 0u32;
+    let mut delta_v1_count = 0u32;
+    let mut delta_v2_count = 0u32;
+    let mut raw_count = 0u32;
+    let mut payload_bytes = 0u64;
+
+    while let Some((_, pkt_type, plen)) = reader.stream.next_frame_meta(&mut curr, &prev)? {
+        match pkt_type {
+            PACKET_I => keyframe_count += 1,
+            PACKET_P => delta_v1_count += 1,
+            PACKET_P_V2 => delta_v2_count += 1,
+            PACKET_RAW => raw_count += 1,
+            _ => {}
+        }
+        payload_bytes = payload_bytes.saturating_add(plen as u64);
+        for &w in &curr {
+            hasher.update(&w.to_be_bytes());
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    Ok(BvidInspectReport {
+        header,
+        keyframe_count,
+        delta_v1_count,
+        delta_v2_count,
+        raw_count,
+        payload_bytes,
+        has_seek_table,
+        seek_entries,
+        decoded_sha256: hasher.finalize_hex(),
+    })
+}
+
+/// Stream-render and encode a `.bscene` directly into any `Write` sink (`stdout` or file).
+pub fn bake_scene_to_writer_with<W: Write>(
+    spec: &SceneSpec,
+    out: W,
+    threads: usize,
+    codec: CodecVersion,
+) -> Result<BvidStats> {
+    spec.validate()?;
+    let header = BvidHeader::from_scene_with_codec(spec, codec);
+    let accel = SceneAccel::compile(spec);
+    let mut writer = BvidWriter::new(out, header)?;
+    let mut state = TemporalState::new(spec.render.width, spec.render.height);
+
+    for frame in 0..header.frame_count {
+        let cam = render_temporal_frame(spec, &accel, frame, threads, &mut state);
+        writer.write_frame(frame, &state.curr_bits, &state.prev_bits)?;
+        state.advance(cam);
+    }
+
+    writer.finish()
 }
 
 /// Stream-render and encode a `.bscene` directly to `.bvid` in O(1) memory (< 32 MB RSS).

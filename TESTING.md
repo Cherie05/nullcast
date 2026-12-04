@@ -3,7 +3,7 @@
 All builds and test runs follow the low-RAM workstation guardrails:
 
 ```bash
-./scripts/safe-cargo.sh test -- --test-threads=2
+./scripts/safe-cargo.sh test --workspace -- --test-threads=2
 ```
 
 ---
@@ -34,6 +34,10 @@ All builds and test runs follow the low-RAM workstation guardrails:
    - Verifies `.bvid` v2 `8×8` tile-mask codec round-trips bit-identically and retains full `.bvid` v1 backward compatibility across all canonical scenes.
    - Verifies `HotReloader` preserves the last valid scene on syntax/validation errors and recovers cleanly once fixed.
    - Verifies multi-shot `cut` / `dissolve` boundary frame alignment and backward compatibility with all v0.1 `.bscene` files.
+8. **External Media Ingest, Pipe Streaming, Adversarial Codec Hardening & WASM Core (`src/ingest.rs`, `tests/codec_hardening.rs`, `wasm/src/lib.rs`):**
+   - Verifies sorted `.pgm` (`P5`) / `.ppm` (`P6`) ingest, Netpbm single-byte whitespace preservation (`0x0A`/`0x20` first pixel safety), `--raw-gray` stream error handling, and `bake -o - | inspect-bvid -` O(1)-RAM piping.
+   - `tests/codec_hardening.rs`: feeds truncated headers, `u32::MAX` counts/payloads, overflow dimensions, corrupt v2 tile masks, corrupt RLE tags, malformed/non-monotonic `BVIX` seek entries (including delta pointers), and a 600-case deterministic byte-mutation corpus — verifying zero panics and bounded allocations.
+   - `wasm/` unit tests + `./scripts/build-wasm.sh`: verifies safe `bf_alloc_input` / `bf_parse_scene` / `bf_render_frame` ABI natively and in `wasm32-unknown-unknown`.
 
 ---
 
