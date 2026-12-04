@@ -253,6 +253,15 @@ pub extern "C" fn bf_last_error_len() -> u32 {
 mod tests {
     use super::*;
 
+    /// Serializes WASM ABI tests since `bf_*` FFI entrypoints share the process-global `ENGINE`.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_engine(|eng| *eng = WasmEngine::default());
+        guard
+    }
+
     fn load_test_scene(src: &str) -> i32 {
         let bytes = src.as_bytes();
         with_engine(|eng| {
@@ -264,6 +273,7 @@ mod tests {
 
     #[test]
     fn wasm_abi_parses_renders_and_reports_errors() {
+        let _guard = lock_and_reset();
         assert_eq!(bf_alloc_input(0), std::ptr::null_mut());
         assert_eq!(load_test_scene("render { width 100 height 10 }"), 0);
         assert!(bf_last_error_len() > 0);
@@ -293,6 +303,7 @@ sphere { pos 0 1 0 radius 0.9 }
 
     #[test]
     fn wasm_abi_renders_color_lakeside_and_waterfall_rgba_frames() {
+        let _guard = lock_and_reset();
         for preset in ["lakeside_seasons", "weather_waterfall"] {
             let src = format!(
                 "\
