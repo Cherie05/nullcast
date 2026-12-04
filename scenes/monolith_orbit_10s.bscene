@@ -15,22 +15,22 @@ render {
 
 camera {
     path orbit
-    pos 0.0 2.45 7.2
-    target 0.0 1.45 0.0
-    radius 7.2
+    pos 0.0 2.65 8.2
+    target 0.0 1.85 0.0
+    radius 8.2
     speed 1.0
-    bob 0.18
+    bob 0.16
     fov 54.0
 }
 
 light {
-    dir 0.52 0.76 -0.38
-    fog_density 0.028
-    fog_bias 0.18
-    ambient 0.20
+    dir 0.56 0.68 0.48
+    fog_density 0.025
+    fog_bias 0.04
+    ambient 0.14
     shadow_softness 10.0
-    ao_strength 0.50
-    contrast 1.20
+    ao_strength 0.55
+    contrast 1.55
 }
 
 biome {
@@ -48,7 +48,7 @@ box {
     size 3.6 0.50 3.6
     round 0.06
     op union
-    albedo 0.85
+    albedo 0.88
 }
 
 # Central towering brutalist slab
@@ -57,7 +57,7 @@ box {
     size 1.65 3.6 1.65
     round 0.08
     op smooth_union 0.22
-    albedo 0.95
+    albedo 0.96
 }
 
 # Sculpted cylindrical aperture carved through the core
@@ -65,7 +65,7 @@ sphere {
     pos 0.0 2.05 0.0
     radius 1.05
     op smooth_subtract 0.18
-    albedo 0.95
+    albedo 0.96
 }
 
 # Floating core orb inside the carved aperture
@@ -76,14 +76,14 @@ sphere {
     albedo 1.0
 }
 
-# Flanking inclined capsule buttress & crown cone spire
+# Flanking inclined capsule buttresses & crown cone spire
 capsule {
     pos -1.55 1.35 0.0
     a 0.35 1.15 0.0
     b -0.35 -1.10 0.0
     radius 0.28
     op smooth_union 0.16
-    albedo 0.88
+    albedo 0.90
 }
 
 capsule {
@@ -92,7 +92,7 @@ capsule {
     b 0.35 -1.10 0.0
     radius 0.28
     op smooth_union 0.16
-    albedo 0.88
+    albedo 0.90
 }
 
 cone {
@@ -100,5 +100,5 @@ cone {
     radius 0.72
     height 1.15
     op smooth_union 0.12
-    albedo 0.98
+    albedo 1.0
 }

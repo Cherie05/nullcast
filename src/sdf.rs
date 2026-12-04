@@ -490,9 +490,14 @@ fn eval_tunnel_biome(biome: &BiomeConfig, p: Vec3) -> SdfHit {
         Vec3::new(p.x, p.y - mid_y, 0.0),
         Vec3::new(half_w, half_h, 1e4),
     );
+    let wall_albedo = if p.y < biome.ground_y + 0.08 {
+        0.55
+    } else {
+        0.42
+    };
     let mut best = SdfHit {
         dist: -inner_box,
-        albedo: 0.68,
+        albedo: wall_albedo,
     };
 
     // Repeating floor curb / track rails along Z for strong perspective cues.
@@ -654,9 +659,9 @@ fn eval_rain_biome(biome: &BiomeConfig, p: Vec3, anim: AnimTime) -> SdfHit {
                 }
                 let d_drop = sd_capsule(
                     q,
-                    Vec3::new(-wind_shear * 0.25, -0.32, 0.0),
-                    Vec3::new(wind_shear * 0.25, 0.32, 0.0),
-                    0.026,
+                    Vec3::new(-wind_shear * 0.25, -0.36, 0.0),
+                    Vec3::new(wind_shear * 0.25, 0.36, 0.0),
+                    0.042,
                 );
                 if d_drop < best.dist {
                     best = SdfHit {

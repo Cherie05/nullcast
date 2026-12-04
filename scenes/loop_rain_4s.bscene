@@ -8,7 +8,7 @@ render {
     duration 4.0
     loop true
     dither blue
-    hysteresis 0.05
+    hysteresis 0.04
     max_steps 64
     max_dist 48.0
 }
@@ -16,65 +16,65 @@ render {
 camera {
     path static
     pos 0.0 1.55 6.4
-    target 0.0 1.40 0.0
-    fov 56.0
+    target 0.0 1.45 0.0
+    fov 54.0
 }
 
 light {
-    dir 0.32 0.82 -0.48
-    fog_density 0.055
-    fog_bias 0.14
-    ambient 0.22
+    dir 0.48 0.72 0.50
+    fog_density 0.045
+    fog_bias 0.04
+    ambient 0.12
     shadow_softness 7.0
-    ao_strength 0.40
-    contrast 1.25
+    ao_strength 0.45
+    contrast 1.55
 }
 
 biome {
     kind rain
     seed 4049
-    density 0.82
+    density 0.90
     wind 0.45
-    cell_size 2.6
+    cell_size 2.2
     ground_y 0.0
 }
 
-# Silhouetted minimalist shrine-gate frame catching backlight against night rain
+# Silhouetted minimalist shrine-gate frame catching key light against dark night rain
 cylinder {
     pos -1.45 1.45 0.0
-    radius 0.17
+    radius 0.19
     height 2.9
     op union
-    albedo 0.88
+    albedo 0.92
 }
 
 cylinder {
     pos 1.45 1.45 0.0
-    radius 0.17
+    radius 0.19
     height 2.9
     op union
-    albedo 0.88
+    albedo 0.92
 }
 
 box {
     pos 0.0 2.75 0.0
-    size 3.9 0.26 0.34
+    size 4.1 0.28 0.36
     round 0.04
     op smooth_union 0.12
-    albedo 0.94
+    albedo 0.98
 }
 
 box {
-    pos 0.0 2.22 0.0
-    size 3.2 0.16 0.24
+    pos 0.0 2.20 0.0
+    size 3.3 0.18 0.26
     round 0.02
     op union
-    albedo 0.90
+    albedo 0.92
 }
 
 sphere {
     pos -2.55 0.68 1.2
-    radius 0.48
+    radius 0.52
     op smooth_union 0.18
-    albedo 0.82
+    albedo 0.85
 }

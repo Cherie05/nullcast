@@ -24,13 +24,13 @@ camera {
 }
 
 light {
-    dir 0.45 0.78 -0.42
-    fog_density 0.048
-    fog_bias 0.78
-    ambient 0.18
+    dir 0.45 0.72 0.52
+    fog_density 0.042
+    fog_bias 0.88
+    ambient 0.14
     shadow_softness 8.0
-    ao_strength 0.45
-    contrast 1.18
+    ao_strength 0.55
+    contrast 1.55
 }
 
 biome {

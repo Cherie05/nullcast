@@ -1,8 +1,30 @@
 # bitframe
 
-A clean-room, CPU-only **1-bit (`0`/`1`) procedural SDF scene and streaming video engine** written in pure Rust (`std` only, zero external crates, `#![forbid(unsafe_code)]`).
+**A clean-room, CPU-only 1-bit (`0`/`1`) procedural SDF scene & streaming video engine** written in pure Rust (`std` only, zero external crates, `#![forbid(unsafe_code)]`).
 
-`bitframe` renders analytic signed distance fields directly into 1-bit packed bitplanes at interactive terminal frame rates while staying under **4 MB of runtime RSS**.
+`bitframe` raymarches analytic signed distance fields directly into 1-bit packed `u64` bitplanes and renders live to your terminal or streams compact `.bvid` video files from disk while staying under **4 MB of runtime RAM**.
+
+---
+
+## Live Output Gallery (Rendered Directly by `bitframe`)
+
+### Terminal Output Modes (`--mode bin` `0`/`1` & `--mode braille`)
+
+![bitframe terminal modes preview](assets/terminal_modes.png)
+
+### Canonical Scenes (`256×144` Blue-Noise + Temporal Hysteresis `.bvid` Streams)
+
+| `scenes/forest_walk_30s.bscene` | `scenes/loop_rain_4s.bscene` |
+| :---: | :---: |
+| ![30s misty forest walk](assets/forest_walk.gif) | ![4s seamless rain loop](assets/loop_rain.gif) |
+| Winding misty conifer trail (`walk` rig, swaying canopies) | Seamless night rain & torii silhouette (`rain` rig + CSG) |
+| **`bitframe live scenes/forest_walk_30s.bscene --mode bin`** | **`bitframe live scenes/loop_rain_4s.bscene --mode braille --width 256 --height 144`** |
+
+| `scenes/loop_tunnel_4s.bscene` | `scenes/monolith_orbit_10s.bscene` |
+| :---: | :---: |
+| ![4s seamless brutalist tunnel](assets/loop_tunnel.gif) | ![10s seamless monolith orbit](assets/monolith_orbit.gif) |
+| Brutalist arch corridor with rails (`tunnel` loop rig) | Carved brutalist monolith, orb & soft shadows (`orbit` rig) |
+| **`bitframe live scenes/loop_tunnel_4s.bscene --mode half --width 128 --height 72`** | **`bitframe live scenes/monolith_orbit_10s.bscene --mode braille --width 256 --height 144`** |
 
 ---
 
@@ -15,7 +37,7 @@ A clean-room, CPU-only **1-bit (`0`/`1`) procedural SDF scene and streaming vide
   - `bin`: bright `1` / dim `0` glyphs
   - `braille`: `2×4` Unicode Braille (`U+2800..U+28FF`, 8× effective density)
   - `half`: `1×2` half-blocks (` `, `▀`, `▄`, `█`)
-- **Offline Scene & Camera Studio (`tools/studio.html`):** Single-file, zero-dependency light-themed visual `.bscene` editor and XZ/ZY trajectory previewer.
+- **Offline Scene & Camera Studio ([`tools/studio.html`](tools/studio.html)):** Single-file, zero-dependency light-themed visual `.bscene` editor and XZ/ZY trajectory previewer.
 
 ---
 
@@ -60,18 +82,18 @@ CARGO_BUILD_JOBS=2 nice -n 10 cargo build --release
 
 ---
 
-## Canonical Scenes & Measured Benchmarks
+## Measured Benchmarks & Determinism
 
 Measured with `./bench.sh` (release build, `CARGO_BUILD_JOBS=2`, zero external crates):
 
 | Scene | Resolution | Frames | Live Rate | Bake (`-t 4`) | `.bvid` Size | `-t 1 == -t 4` SHA-256 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `scenes/forest_walk_30s.bscene` | `128×36` | `900 @ 30fps` | `173.6 fps` (`5.76 ms/f`) | `5.21 s` | `74,870 B` (`6.92×`) | Match |
-| `scenes/loop_rain_4s.bscene` | `128×36` | `120 @ 30fps` | `107.4 fps` (`9.31 ms/f`) | `1.11 s` | `5,628 B` (`12.28×`) | Match |
-| `scenes/loop_tunnel_4s.bscene` | `128×36` | `120 @ 30fps` | `683.1 fps` (`1.46 ms/f`) | `0.17 s` | `9,135 B` (`7.57×`) | Match |
-| `scenes/monolith_orbit_10s.bscene` | `128×36` | `300 @ 30fps` | `149.4 fps` (`6.69 ms/f`) | `2.01 s` | `13,727 B` (`12.59×`) | Match |
+| `scenes/forest_walk_30s.bscene` | `128×36` | `900 @ 30fps` | `146.3 fps` (`6.83 ms/f`) | `5.80 s` | `119,165 B` (`4.35×`) | Match |
+| `scenes/loop_rain_4s.bscene` | `128×36` | `120 @ 30fps` | `97.0 fps` (`10.30 ms/f`) | `1.22 s` | `11,110 B` (`6.22×`) | Match |
+| `scenes/loop_tunnel_4s.bscene` | `128×36` | `120 @ 30fps` | `632.4 fps` (`1.58 ms/f`) | `0.19 s` | `21,499 B` (`3.22×`) | Match |
+| `scenes/monolith_orbit_10s.bscene` | `128×36` | `300 @ 30fps` | `138.4 fps` (`7.22 ms/f`) | `2.05 s` | `17,529 B` (`9.86×`) | Match |
 
-Peak RSS during 900-frame `forest_walk_30s.bscene` bakes: **~3.3 MB** (`3,304 KB` at `128×36`, `3,284 KB` at `256×144`).
+Peak RSS during 900-frame `forest_walk_30s.bscene` bakes: **~3.4 MB** (`3,504 KB` at `128×36`, `3,376 KB` at `256×144`).
 
 ---
 
@@ -96,6 +118,7 @@ CARGO_BUILD_JOBS=2 cargo test -- --test-threads=2
 ```text
 .cargo/config.toml         # Compiler job cap (jobs = 2)
 Cargo.toml                 # Zero external dependencies; thin LTO release profile
+assets/                    # Rendered GIFs & terminal mode demo image for README
 src/
   lib.rs                   # #![forbid(unsafe_code)], shared errors & modes
   main.rs                  # CLI subcommands (live, bake, play, inspect, bench)
