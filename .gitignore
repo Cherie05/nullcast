@@ -1,0 +1,14 @@
+# Build outputs
+/target/
+**/*.rs.bk
+
+# Generated diagnostic and baked media outputs
+*.bvid
+*.pbm
+*.tmp
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~

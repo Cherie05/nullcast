@@ -1,0 +1,903 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bitframe Studio — Offline 1-Bit Scene Editor</title>
+<style>
+  :root {
+    --bg: #f6f6f3;
+    --panel: #ffffff;
+    --ink: #161616;
+    --muted: #666660;
+    --border: #dcdcd6;
+    --accent: #111111;
+    --accent-soft: #ebebea;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  header h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  header .sub { color: var(--muted); font-size: 12px; margin-left: 10px; font-weight: 400; text-transform: none; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button, select {
+    font: inherit;
+    padding: 5px 11px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--ink);
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  button.primary {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+  }
+  button:hover { background: var(--accent-soft); }
+  button.primary:hover { background: #333; }
+  main {
+    display: grid;
+    grid-template-columns: 350px 1fr 370px;
+    gap: 14px;
+    padding: 14px 20px;
+    min-height: calc(100vh - 54px);
+  }
+  @media (max-width: 1120px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 4px;
+    margin-bottom: 6px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  label {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  input[type="number"], input[type="text"], select.full {
+    width: 100%;
+    padding: 4px 6px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    background: #fcfcfa;
+    color: var(--ink);
+  }
+  input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent); }
+  .check-row { flex-direction: row; align-items: center; gap: 6px; padding-top: 14px; color: var(--ink); }
+  canvas {
+    width: 100%;
+    background: #fcfcfa;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    display: block;
+  }
+  .scrubber {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+  .scrubber input[type="range"] { flex: 1; accent-color: var(--accent); }
+  textarea {
+    width: 100%;
+    flex: 1;
+    min-height: 360px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.45;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: #fcfcfa;
+    color: var(--ink);
+    resize: vertical;
+  }
+  .prim-item {
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 8px;
+    background: #fafaf7;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .prim-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .warn {
+    color: #9b1c1c;
+    background: #fef2f2;
+    border: 1px solid #f5c2c2;
+    padding: 6px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    display: none;
+  }
+  .meta-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>bitframe Studio<span class="sub">Offline 1-Bit SDF Scene &amp; Camera Path Editor</span></h1>
+  </div>
+  <div class="toolbar">
+    <select id="presetSelect" title="Load canonical preset">
+      <option value="forest">Preset: forest_walk_30s</option>
+      <option value="rain">Preset: loop_rain_4s</option>
+      <option value="tunnel">Preset: loop_tunnel_4s</option>
+      <option value="monolith">Preset: monolith_orbit_10s</option>
+    </select>
+    <button id="loadPresetBtn">Load Preset</button>
+    <label style="flex-direction:row;align-items:center;cursor:pointer;">
+      <input type="file" id="importFile" accept=".bscene,.txt" style="display:none">
+      <button type="button" id="importBtn">Import .bscene</button>
+    </label>
+    <button id="copyBtn">Copy .bscene</button>
+    <button class="primary" id="downloadBtn">Export .bscene</button>
+  </div>
+</header>
+
+<main>
+  <!-- Left Column: Scene Parameters -->
+  <div class="card" style="overflow-y:auto;max-height:calc(100vh - 82px);">
+    <div id="validationWarn" class="warn"></div>
+
+    <div>
+      <div class="section-title">Render</div>
+      <div class="grid2">
+        <label>Width (×64, ≤2048)<input type="number" id="r_width" step="64" min="64" max="2048"></label>
+        <label>Height (≤2048)<input type="number" id="r_height" min="1" max="2048"></label>
+        <label>FPS<input type="number" id="r_fps" min="1" max="240"></label>
+        <label>Duration (s)<input type="number" id="r_duration" step="0.5" min="0.5"></label>
+        <label>Dither
+          <select id="r_dither" class="full"><option value="blue">blue</option><option value="bayer">bayer</option></select>
+        </label>
+        <label>Hysteresis<input type="number" id="r_hyst" step="0.01" min="0" max="0.5"></label>
+        <label>Max Steps (≤160)<input type="number" id="r_steps" min="1" max="160"></label>
+        <label class="check-row"><input type="checkbox" id="r_loop"> Seamless Loop</label>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Camera</div>
+      <div class="grid2">
+        <label>Path
+          <select id="c_path" class="full">
+            <option value="static">static</option>
+            <option value="walk">walk</option>
+            <option value="orbit">orbit</option>
+            <option value="tunnel">tunnel</option>
+          </select>
+        </label>
+        <label>FOV (°)<input type="number" id="c_fov" step="1" min="10" max="170"></label>
+        <label>Speed<input type="number" id="c_speed" step="0.1"></label>
+        <label>Orbit Radius<input type="number" id="c_radius" step="0.2" min="0"></label>
+        <label>Bob<input type="number" id="c_bob" step="0.01" min="0"></label>
+        <label>Sway<input type="number" id="c_sway" step="0.05"></label>
+      </div>
+      <label style="margin-top:6px">Origin (x y z)
+        <div class="grid3">
+          <input type="number" id="c_px" step="0.2"><input type="number" id="c_py" step="0.2"><input type="number" id="c_pz" step="0.2">
+        </div>
+      </label>
+      <label style="margin-top:6px">Target (x y z)
+        <div class="grid3">
+          <input type="number" id="c_tx" step="0.2"><input type="number" id="c_ty" step="0.2"><input type="number" id="c_tz" step="0.2">
+        </div>
+      </label>
+    </div>
+
+    <div>
+      <div class="section-title">Light &amp; Fog</div>
+      <label>Direction (x y z)
+        <div class="grid3">
+          <input type="number" id="l_dx" step="0.05"><input type="number" id="l_dy" step="0.05"><input type="number" id="l_dz" step="0.05">
+        </div>
+      </label>
+      <div class="grid2" style="margin-top:6px">
+        <label>Fog Density<input type="number" id="l_fogd" step="0.005" min="0"></label>
+        <label>Fog Bias<input type="number" id="l_fogb" step="0.02" min="0" max="1"></label>
+        <label>Ambient<input type="number" id="l_amb" step="0.02" min="0" max="1"></label>
+        <label>Contrast<input type="number" id="l_con" step="0.05" min="0.2"></label>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Biome</div>
+      <div class="grid2">
+        <label>Kind
+          <select id="b_kind" class="full">
+            <option value="none">none</option>
+            <option value="forest">forest</option>
+            <option value="tunnel">tunnel</option>
+            <option value="rain">rain</option>
+            <option value="monolith">monolith</option>
+          </select>
+        </label>
+        <label>Seed<input type="number" id="b_seed" min="0"></label>
+        <label>Density<input type="number" id="b_density" step="0.05" min="0" max="1"></label>
+        <label>Wind<input type="number" id="b_wind" step="0.05"></label>
+        <label>Cell Size<input type="number" id="b_cell" step="0.25" min="0.5"></label>
+        <label>Corridor Width<input type="number" id="b_corr" step="0.1" min="0.3"></label>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">
+        <span>Primitives (<span id="primCount">0</span>)</span>
+        <button type="button" id="addPrimBtn" style="padding:2px 8px;font-size:11px;">+ Add</button>
+      </div>
+      <div id="primList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+  </div>
+
+  <!-- Center Column: Camera Path & SDF Layout Preview -->
+  <div class="card">
+    <div class="section-title">
+      <span>Top-Down XZ Trajectory &amp; Frustum Preview</span>
+      <span class="meta-pill" id="statsPill">128×36 · 900f</span>
+    </div>
+    <canvas id="topCanvas" width="640" height="420"></canvas>
+    <div class="scrubber">
+      <button type="button" id="playBtn">Play</button>
+      <input type="range" id="timeSlider" min="0" max="1" step="0.002" value="0">
+      <span id="timeLabel">0.00s / φ=0.00</span>
+    </div>
+    <div class="section-title">Side Elevation (ZY Profile)</div>
+    <canvas id="sideCanvas" width="640" height="170"></canvas>
+  </div>
+
+  <!-- Right Column: Live .bscene Source -->
+  <div class="card">
+    <div class="section-title">
+      <span>Generated .bscene Source</span>
+      <span class="meta-pill" id="cmdHint">bitframe live scene.bscene</span>
+    </div>
+    <textarea id="sourceOut" readonly></textarea>
+    <div style="font-size:11px;color:var(--muted);">
+      Run locally:<br>
+      <code id="cliSample">./target/release/bitframe live scenes/forest_walk_30s.bscene --mode bin</code>
+    </div>
+  </div>
+</main>
+
+<script>
+(() => {
+  const PRESETS = {
+    forest: {
+      name: "forest_walk_30s.bscene",
+      render: { width: 128, height: 36, fps: 30, duration: 30.0, loop: false, dither: "blue", hysteresis: 0.08, max_steps: 96 },
+      camera: { path: "walk", pos: [0, 1.65, 0], target: [0, 1.45, -4.8], speed: 1.85, bob: 0.08, sway: 0.35, fov: 58, radius: 6.0 },
+      light: { dir: [0.45, 0.78, -0.42], fog_density: 0.048, fog_bias: 0.78, ambient: 0.18, contrast: 1.18 },
+      biome: { kind: "forest", seed: 1337, density: 0.85, wind: 0.65, cell_size: 4.5, corridor_width: 2.5 },
+      primitives: []
+    },
+    rain: {
+      name: "loop_rain_4s.bscene",
+      render: { width: 128, height: 36, fps: 30, duration: 4.0, loop: true, dither: "blue", hysteresis: 0.05, max_steps: 64 },
+      camera: { path: "static", pos: [0, 1.55, 6.4], target: [0, 1.4, 0], speed: 1.0, bob: 0.0, sway: 0.0, fov: 56, radius: 6.4 },
+      light: { dir: [0.32, 0.82, -0.48], fog_density: 0.055, fog_bias: 0.14, ambient: 0.22, contrast: 1.25 },
+      biome: { kind: "rain", seed: 4049, density: 0.82, wind: 0.45, cell_size: 2.6, corridor_width: 2.0 },
+      primitives: [
+        { shape: "cylinder", pos: [-1.45, 1.45, 0], size: [0.17, 2.9, 0.17], op: "union", op_k: 0.1, repeat: [0, 0, 0], albedo: 0.88 },
+        { shape: "cylinder", pos: [1.45, 1.45, 0], size: [0.17, 2.9, 0.17], op: "union", op_k: 0.1, repeat: [0, 0, 0], albedo: 0.88 },
+        { shape: "box", pos: [0, 2.75, 0], size: [3.9, 0.26, 0.34], op: "smooth_union", op_k: 0.12, repeat: [0, 0, 0], albedo: 0.94 },
+        { shape: "box", pos: [0, 2.22, 0], size: [3.2, 0.16, 0.24], op: "union", op_k: 0.1, repeat: [0, 0, 0], albedo: 0.90 },
+        { shape: "sphere", pos: [-2.55, 0.68, 1.2], size: [0.48, 0.48, 0.48], op: "smooth_union", op_k: 0.18, repeat: [0, 0, 0], albedo: 0.82 }
+      ]
+    },
+    tunnel: {
+      name: "loop_tunnel_4s.bscene",
+      render: { width: 128, height: 36, fps: 30, duration: 4.0, loop: true, dither: "blue", hysteresis: 0.07, max_steps: 96 },
+      camera: { path: "tunnel", pos: [0, 1.35, 0], target: [0, 1.3, -6.0], speed: 3.0, bob: 0.04, sway: 0.22, fov: 64, radius: 4.0 },
+      light: { dir: [0.18, 0.94, -0.28], fog_density: 0.052, fog_bias: 0.14, ambient: 0.20, contrast: 1.22 },
+      biome: { kind: "tunnel", seed: 77, density: 0.90, wind: 0.0, cell_size: 4.0, corridor_width: 2.5 },
+      primitives: []
+    },
+    monolith: {
+      name: "monolith_orbit_10s.bscene",
+      render: { width: 128, height: 36, fps: 30, duration: 10.0, loop: true, dither: "blue", hysteresis: 0.06, max_steps: 96 },
+      camera: { path: "orbit", pos: [0, 2.45, 7.2], target: [0, 1.45, 0], speed: 1.0, bob: 0.18, sway: 0.0, fov: 54, radius: 7.2 },
+      light: { dir: [0.52, 0.76, -0.38], fog_density: 0.028, fog_bias: 0.18, ambient: 0.20, contrast: 1.20 },
+      biome: { kind: "monolith", seed: 9001, density: 0.55, wind: 0.15, cell_size: 7.0, corridor_width: 2.5 },
+      primitives: [
+        { shape: "box", pos: [0, 0.25, 0], size: [3.6, 0.5, 3.6], op: "union", op_k: 0.1, repeat: [0, 0, 0], albedo: 0.85 },
+        { shape: "box", pos: [0, 2.15, 0], size: [1.65, 3.6, 1.65], op: "smooth_union", op_k: 0.22, repeat: [0, 0, 0], albedo: 0.95 },
+        { shape: "sphere", pos: [0, 2.05, 0], size: [1.05, 1.05, 1.05], op: "smooth_subtract", op_k: 0.18, repeat: [0, 0, 0], albedo: 0.95 },
+        { shape: "sphere", pos: [0, 2.05, 0], size: [0.52, 0.52, 0.52], op: "union", op_k: 0.1, repeat: [0, 0, 0], albedo: 1.0 },
+        { shape: "cone", pos: [0, 4.35, 0], size: [0.72, 1.15, 0.72], op: "smooth_union", op_k: 0.12, repeat: [0, 0, 0], albedo: 0.98 }
+      ]
+    }
+  };
+
+  let state = JSON.parse(JSON.stringify(PRESETS.forest));
+  let phi = 0;
+  let playing = false;
+  let lastTick = 0;
+
+  const $ = (id) => document.getElementById(id);
+
+  function forestPathX(z) {
+    return 1.7 * Math.sin(0.14 * z) + 0.75 * Math.cos(0.065 * z);
+  }
+
+  function evalCameraAt(p) {
+    const c = state.camera;
+    const dur = Math.max(0.1, state.render.duration);
+    const sec = p * dur;
+    const tau = Math.PI * 2;
+    if (c.path === "static") {
+      return { origin: [...c.pos], target: [...c.target] };
+    }
+    if (c.path === "walk") {
+      if (state.render.loop) {
+        const dx = c.sway * 0.45 * Math.sin(tau * p);
+        const dz = c.speed * 0.35 * Math.cos(tau * p);
+        const dy = c.bob * Math.abs(Math.sin(tau * 2 * p));
+        return {
+          origin: [c.pos[0] + dx, c.pos[1] + dy, c.pos[2] + dz],
+          target: [c.target[0] + dx * 0.7, c.target[1] + dy * 0.5, c.target[2] + dz * 0.5]
+        };
+      }
+      const z = c.pos[2] - c.speed * sec;
+      const bx = state.biome.kind === "forest" ? forestPathX(z) : c.pos[0];
+      const sx = c.sway * 0.28 * Math.sin(sec * 0.85);
+      const by = c.bob * Math.abs(Math.sin(sec * 5.2));
+      const lz = z - 4.8;
+      const lx = state.biome.kind === "forest" ? forestPathX(lz) : c.target[0];
+      return {
+        origin: [bx + sx, c.pos[1] + by, z],
+        target: [lx, c.target[1], lz]
+      };
+    }
+    if (c.path === "orbit") {
+      const rx = c.pos[0] - c.target[0];
+      const rz = c.pos[2] - c.target[2];
+      const r = Math.max(1.0, c.radius, Math.hypot(rx, rz));
+      const a0 = Math.atan2(rx, rz);
+      const ang = state.render.loop ? (a0 + tau * p) : (a0 + c.speed * 0.42 * sec);
+      const by = state.render.loop ? c.bob * Math.sin(tau * 2 * p) : c.bob * Math.sin(sec * 1.8);
+      return {
+        origin: [c.target[0] + r * Math.sin(ang), c.pos[1] + by, c.target[2] + r * Math.cos(ang)],
+        target: [...c.target]
+      };
+    }
+    // tunnel
+    const cell = Math.max(2.0, state.biome.cell_size);
+    const cellsPerLoop = Math.max(1, Math.round((c.speed * dur) / cell));
+    const z = state.render.loop ? (c.pos[2] - p * cellsPerLoop * cell) : (c.pos[2] - c.speed * sec);
+    const sx = state.render.loop ? c.sway * 0.25 * Math.sin(tau * p) : c.sway * 0.25 * Math.sin(sec * 1.2);
+    const by = state.render.loop ? c.bob * Math.cos(tau * 2 * p) : c.bob * Math.cos(sec * 2.4);
+    return {
+      origin: [c.pos[0] + sx, c.pos[1] + by, z],
+      target: [c.target[0] + sx * 0.35, c.target[1], z - 6.0]
+    };
+  }
+
+  function syncInputsFromState() {
+    const r = state.render, c = state.camera, l = state.light, b = state.biome;
+    $("r_width").value = r.width;
+    $("r_height").value = r.height;
+    $("r_fps").value = r.fps;
+    $("r_duration").value = r.duration;
+    $("r_loop").checked = r.loop;
+    $("r_dither").value = r.dither;
+    $("r_hyst").value = r.hysteresis;
+    $("r_steps").value = r.max_steps;
+
+    $("c_path").value = c.path;
+    $("c_fov").value = c.fov;
+    $("c_speed").value = c.speed;
+    $("c_radius").value = c.radius;
+    $("c_bob").value = c.bob;
+    $("c_sway").value = c.sway;
+    $("c_px").value = c.pos[0]; $("c_py").value = c.pos[1]; $("c_pz").value = c.pos[2];
+    $("c_tx").value = c.target[0]; $("c_ty").value = c.target[1]; $("c_tz").value = c.target[2];
+
+    $("l_dx").value = l.dir[0]; $("l_dy").value = l.dir[1]; $("l_dz").value = l.dir[2];
+    $("l_fogd").value = l.fog_density;
+    $("l_fogb").value = l.fog_bias;
+    $("l_amb").value = l.ambient;
+    $("l_con").value = l.contrast;
+
+    $("b_kind").value = b.kind;
+    $("b_seed").value = b.seed;
+    $("b_density").value = b.density;
+    $("b_wind").value = b.wind;
+    $("b_cell").value = b.cell_size;
+    $("b_corr").value = b.corridor_width;
+
+    renderPrimList();
+    updateAll();
+  }
+
+  function readStateFromInputs() {
+    const num = (id, def = 0) => {
+      const v = parseFloat($(id).value);
+      return Number.isFinite(v) ? v : def;
+    };
+    state.render.width = Math.round(num("r_width", 128));
+    state.render.height = Math.round(num("r_height", 36));
+    state.render.fps = Math.round(num("r_fps", 30));
+    state.render.duration = num("r_duration", 4);
+    state.render.loop = $("r_loop").checked;
+    state.render.dither = $("r_dither").value;
+    state.render.hysteresis = num("r_hyst", 0.08);
+    state.render.max_steps = Math.round(num("r_steps", 96));
+
+    state.camera.path = $("c_path").value;
+    state.camera.fov = num("c_fov", 58);
+    state.camera.speed = num("c_speed", 1.5);
+    state.camera.radius = num("c_radius", 6);
+    state.camera.bob = num("c_bob", 0.05);
+    state.camera.sway = num("c_sway", 0.25);
+    state.camera.pos = [num("c_px"), num("c_py"), num("c_pz")];
+    state.camera.target = [num("c_tx"), num("c_ty"), num("c_tz")];
+
+    state.light.dir = [num("l_dx"), num("l_dy"), num("l_dz")];
+    state.light.fog_density = num("l_fogd", 0.04);
+    state.light.fog_bias = num("l_fogb", 0.2);
+    state.light.ambient = num("l_amb", 0.2);
+    state.light.contrast = num("l_con", 1.15);
+
+    state.biome.kind = $("b_kind").value;
+    state.biome.seed = Math.round(num("b_seed", 1337));
+    state.biome.density = num("b_density", 0.85);
+    state.biome.wind = num("b_wind", 0.5);
+    state.biome.cell_size = num("b_cell", 4.5);
+    state.biome.corridor_width = num("b_corr", 2.5);
+  }
+
+  function renderPrimList() {
+    $("primCount").textContent = String(state.primitives.length);
+    const list = $("primList");
+    list.innerHTML = "";
+    state.primitives.forEach((p, idx) => {
+      const box = document.createElement("div");
+      box.className = "prim-item";
+      box.innerHTML = `
+        <div class="prim-head">
+          <span>#${idx + 1} ${p.shape}</span>
+          <button type="button" data-del="${idx}" style="padding:1px 6px;font-size:11px;">Remove</button>
+        </div>
+        <div class="grid2">
+          <label>Shape
+            <select data-k="shape" data-i="${idx}" class="full">
+              ${["sphere","box","capsule","cylinder","cone","plane"].map(s => `<option value="${s}" ${p.shape===s?"selected":""}>${s}</option>`).join("")}
+            </select>
+          </label>
+          <label>CSG Op
+            <select data-k="op" data-i="${idx}" class="full">
+              ${["union","smooth_union","subtract","smooth_subtract"].map(o => `<option value="${o}" ${p.op===o?"selected":""}>${o}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        <div class="grid3">
+          <label>Pos X<input type="number" step="0.2" data-arr="pos" data-c="0" data-i="${idx}" value="${p.pos[0]}"></label>
+          <label>Pos Y<input type="number" step="0.2" data-arr="pos" data-c="1" data-i="${idx}" value="${p.pos[1]}"></label>
+          <label>Pos Z<input type="number" step="0.2" data-arr="pos" data-c="2" data-i="${idx}" value="${p.pos[2]}"></label>
+        </div>
+        <div class="grid3">
+          <label>Size/R<input type="number" step="0.1" min="0.05" data-arr="size" data-c="0" data-i="${idx}" value="${p.size[0]}"></label>
+          <label>H / Y<input type="number" step="0.1" min="0.05" data-arr="size" data-c="1" data-i="${idx}" value="${p.size[1]}"></label>
+          <label>Z / K<input type="number" step="0.1" min="0.01" data-arr="size" data-c="2" data-i="${idx}" value="${p.size[2]}"></label>
+        </div>
+      `;
+      list.appendChild(box);
+    });
+    list.querySelectorAll("button[data-del]").forEach(btn => {
+      btn.onclick = () => {
+        state.primitives.splice(Number(btn.dataset.del), 1);
+        renderPrimList();
+        updateAll();
+      };
+    });
+    list.querySelectorAll("select[data-k], input[data-arr]").forEach(el => {
+      el.oninput = () => {
+        const i = Number(el.dataset.i);
+        if (el.dataset.k) state.primitives[i][el.dataset.k] = el.value;
+        if (el.dataset.arr) state.primitives[i][el.dataset.arr][Number(el.dataset.c)] = parseFloat(el.value) || 0;
+        updateAll();
+      };
+    });
+  }
+
+  function validateState() {
+    const r = state.render;
+    const errs = [];
+    if (r.width < 64 || r.width > 2048 || r.width % 64 !== 0) errs.push("Width must be multiple of 64 in [64..2048].");
+    if (r.height < 1 || r.height > 2048) errs.push("Height must be in [1..2048].");
+    if (r.width * r.height > 2000000) errs.push("Width × Height exceeds 2,000,000 pixel ceiling.");
+    const frames = Math.round(r.duration * r.fps);
+    if (frames < 1 || frames > 18000) errs.push("Frames (duration × fps) must be in [1..18000].");
+    if (r.max_steps < 1 || r.max_steps > 160) errs.push("max_steps must be in [1..160].");
+    const box = $("validationWarn");
+    if (errs.length) {
+      box.textContent = errs.join(" ");
+      box.style.display = "block";
+    } else {
+      box.style.display = "none";
+    }
+    $("statsPill").textContent = `${r.width}×${r.height} · ${frames}f @ ${r.fps}fps`;
+  }
+
+  function buildBsceneText() {
+    const r = state.render, c = state.camera, l = state.light, b = state.biome;
+    const f = (n) => Number(n).toFixed(3).replace(/\.?0+$/, (m) => m.startsWith(".") ? "" : m);
+    let out = `# Generated by bitframe studio.html\n\nrender {\n`;
+    out += `    width ${r.width}\n    height ${r.height}\n    fps ${r.fps}\n`;
+    out += `    duration ${f(r.duration)}\n    loop ${r.loop}\n    dither ${r.dither}\n`;
+    out += `    hysteresis ${f(r.hysteresis)}\n    max_steps ${r.max_steps}\n}\n\n`;
+
+    out += `camera {\n    path ${c.path}\n    pos ${f(c.pos[0])} ${f(c.pos[1])} ${f(c.pos[2])}\n`;
+    out += `    target ${f(c.target[0])} ${f(c.target[1])} ${f(c.target[2])}\n`;
+    out += `    speed ${f(c.speed)}\n    bob ${f(c.bob)}\n    sway ${f(c.sway)}\n    radius ${f(c.radius)}\n    fov ${f(c.fov)}\n}\n\n`;
+
+    out += `light {\n    dir ${f(l.dir[0])} ${f(l.dir[1])} ${f(l.dir[2])}\n`;
+    out += `    fog_density ${f(l.fog_density)}\n    fog_bias ${f(l.fog_bias)}\n`;
+    out += `    ambient ${f(l.ambient)}\n    contrast ${f(l.contrast)}\n}\n\n`;
+
+    out += `biome {\n    kind ${b.kind}\n    seed ${b.seed}\n    density ${f(b.density)}\n`;
+    out += `    wind ${f(b.wind)}\n    cell_size ${f(b.cell_size)}\n    corridor_width ${f(b.corridor_width)}\n}\n`;
+
+    for (const p of state.primitives) {
+      out += `\n${p.shape} {\n`;
+      if (p.shape === "plane") {
+        out += `    y ${f(p.pos[1])}\n`;
+      } else {
+        out += `    pos ${f(p.pos[0])} ${f(p.pos[1])} ${f(p.pos[2])}\n`;
+      }
+      if (p.shape === "sphere") out += `    radius ${f(Math.max(0.05, p.size[0]))}\n`;
+      else if (p.shape === "box") out += `    size ${f(Math.max(0.05, p.size[0]))} ${f(Math.max(0.05, p.size[1]))} ${f(Math.max(0.05, p.size[2]))}\n`;
+      else if (p.shape === "cylinder" || p.shape === "cone" || p.shape === "capsule") {
+        out += `    radius ${f(Math.max(0.05, p.size[0]))}\n    height ${f(Math.max(0.05, p.size[1]))}\n`;
+      }
+      if (p.op === "smooth_union" || p.op === "smooth_subtract") {
+        out += `    op ${p.op} ${f(Math.max(0.01, p.op_k || 0.15))}\n`;
+      } else {
+        out += `    op ${p.op}\n`;
+      }
+      if (p.repeat && (p.repeat[0] > 0 || p.repeat[1] > 0 || p.repeat[2] > 0)) {
+        out += `    repeat ${f(p.repeat[0])} ${f(p.repeat[1])} ${f(p.repeat[2])}\n`;
+      }
+      out += `    albedo ${f(p.albedo ?? 0.9)}\n}\n`;
+    }
+    return out;
+  }
+
+  function drawPreviews() {
+    const tc = $("topCanvas");
+    const ctx = tc.getContext("2d");
+    const W = tc.width, H = tc.height;
+    ctx.clearRect(0, 0, W, H);
+
+    // Determine bounding center based on current camera
+    const cur = evalCameraAt(phi);
+    const cx = cur.origin[0], cz = cur.origin[2];
+    const scale = 18; // px per world unit
+    const toX = (wx) => W * 0.5 + (wx - cx * 0.25) * scale;
+    const toY = (wz) => H * 0.55 + (wz - cz * 0.5) * scale;
+
+    // Grid
+    ctx.strokeStyle = "#ecece6";
+    ctx.lineWidth = 1;
+    const step = state.biome.cell_size || 4.0;
+    for (let gx = -12; gx <= 12; gx++) {
+      const sx = toX(gx * step);
+      ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, H); ctx.stroke();
+    }
+    for (let gz = -20; gz <= 12; gz++) {
+      const sy = toY(gz * step);
+      ctx.beginPath(); ctx.moveTo(0, sy); ctx.lineTo(W, sy); ctx.stroke();
+    }
+
+    // Biome indicator
+    if (state.biome.kind === "forest") {
+      ctx.strokeStyle = "#9ca3af";
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      for (let z = -60; z <= 12; z += 0.5) {
+        const px = toX(forestPathX(z)), py = toY(z);
+        if (z === -60) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    } else if (state.biome.kind === "tunnel") {
+      const hw = state.biome.corridor_width || 2.5;
+      ctx.strokeStyle = "#555";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(toX(-hw), 0); ctx.lineTo(toX(-hw), H);
+      ctx.moveTo(toX(hw), 0); ctx.lineTo(toX(hw), H);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+
+    // Primitives
+    for (const p of state.primitives) {
+      if (p.shape === "plane") continue;
+      const sx = toX(p.pos[0]), sy = toY(p.pos[2]);
+      ctx.strokeStyle = p.op.includes("subtract") ? "#b91c1c" : "#111";
+      ctx.fillStyle = p.op.includes("subtract") ? "rgba(185,28,28,0.12)" : "rgba(17,17,17,0.10)";
+      if (p.shape === "box") {
+        const bw = p.size[0] * scale, bd = p.size[2] * scale;
+        ctx.fillRect(sx - bw * 0.5, sy - bd * 0.5, bw, bd);
+        ctx.strokeRect(sx - bw * 0.5, sy - bd * 0.5, bw, bd);
+      } else {
+        const rad = Math.max(4, p.size[0] * scale);
+        ctx.beginPath(); ctx.arc(sx, sy, rad, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+    }
+
+    // Camera trajectory
+    ctx.strokeStyle = "#2563eb";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (let i = 0; i <= 120; i++) {
+      const sample = evalCameraAt(i / 120);
+      const sx = toX(sample.origin[0]), sy = toY(sample.origin[2]);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    }
+    ctx.stroke();
+
+    // Camera frustum cone at current phi
+    const ox = toX(cur.origin[0]), oy = toY(cur.origin[2]);
+    const dx = cur.target[0] - cur.origin[0];
+    const dz = cur.target[2] - cur.origin[2];
+    const ang = Math.atan2(dz, dx);
+    const halfFov = ((state.camera.fov || 58) * Math.PI) / 360;
+    const len = 80;
+    ctx.fillStyle = "rgba(37,99,235,0.12)";
+    ctx.beginPath();
+    ctx.moveTo(ox, oy);
+    ctx.lineTo(ox + Math.cos(ang - halfFov) * len, oy + Math.sin(ang - halfFov) * len);
+    ctx.lineTo(ox + Math.cos(ang + halfFov) * len, oy + Math.sin(ang + halfFov) * len);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = "#111";
+    ctx.beginPath(); ctx.arc(ox, oy, 5, 0, Math.PI * 2); ctx.fill();
+
+    // Side profile canvas
+    const sc = $("sideCanvas");
+    const sctx = sc.getContext("2d");
+    const SW = sc.width, SH = sc.height;
+    sctx.clearRect(0, 0, SW, SH);
+    const groundY = SH - 28;
+    sctx.strokeStyle = "#999";
+    sctx.beginPath(); sctx.moveTo(0, groundY); sctx.lineTo(SW, groundY); sctx.stroke();
+
+    const sZ = (z) => SW * 0.5 + (z - cz * 0.5) * 16;
+    const sY = (y) => groundY - y * 16;
+
+    for (const p of state.primitives) {
+      if (p.shape === "plane") continue;
+      sctx.strokeStyle = p.op.includes("subtract") ? "#b91c1c" : "#111";
+      const h = (p.shape === "sphere" ? p.size[0] * 2 : p.size[1]) * 16;
+      const w = (p.shape === "box" ? p.size[2] : p.size[0] * 2) * 16;
+      sctx.strokeRect(sZ(p.pos[2]) - w * 0.5, sY(p.pos[1]) - h * 0.5, w, h);
+    }
+
+    sctx.fillStyle = "#2563eb";
+    sctx.beginPath();
+    sctx.arc(sZ(cur.origin[2]), sY(cur.origin[1]), 5, 0, Math.PI * 2);
+    sctx.fill();
+    sctx.strokeStyle = "#2563eb";
+    sctx.beginPath();
+    sctx.moveTo(sZ(cur.origin[2]), sY(cur.origin[1]));
+    sctx.lineTo(sZ(cur.target[2]), sY(cur.target[1]));
+    sctx.stroke();
+
+    const dur = Math.max(0.1, state.render.duration);
+    $("timeLabel").textContent = `${(phi * dur).toFixed(2)}s / φ=${phi.toFixed(2)}`;
+  }
+
+  function updateAll() {
+    validateState();
+    $("sourceOut").value = buildBsceneText();
+    $("cliSample").textContent = `./target/release/bitframe live ${state.name || "scene.bscene"} --mode bin`;
+    drawPreviews();
+  }
+
+  document.querySelectorAll("input, select").forEach(el => {
+    if (["presetSelect", "importFile", "timeSlider"].includes(el.id)) return;
+    el.addEventListener("input", () => { readStateFromInputs(); updateAll(); });
+  });
+
+  $("loadPresetBtn").onclick = () => {
+    const key = $("presetSelect").value;
+    state = JSON.parse(JSON.stringify(PRESETS[key]));
+    phi = 0;
+    $("timeSlider").value = "0";
+    syncInputsFromState();
+  };
+
+  $("addPrimBtn").onclick = () => {
+    state.primitives.push({
+      shape: "sphere", pos: [0, 1.2, 0], size: [0.8, 1.5, 0.8], op: "union", op_k: 0.15, repeat: [0,0,0], albedo: 0.9
+    });
+    renderPrimList();
+    updateAll();
+  };
+
+  $("timeSlider").oninput = () => {
+    phi = parseFloat($("timeSlider").value) || 0;
+    drawPreviews();
+  };
+
+  $("playBtn").onclick = () => {
+    playing = !playing;
+    $("playBtn").textContent = playing ? "Pause" : "Play";
+    lastTick = performance.now();
+    if (playing) requestAnimationFrame(animLoop);
+  };
+
+  function animLoop(now) {
+    if (!playing) return;
+    const dt = (now - lastTick) / 1000;
+    lastTick = now;
+    const dur = Math.max(0.5, state.render.duration);
+    phi = (phi + dt / dur) % 1.0;
+    $("timeSlider").value = String(phi);
+    drawPreviews();
+    requestAnimationFrame(animLoop);
+  }
+
+  $("copyBtn").onclick = async () => {
+    try { await navigator.clipboard.writeText($("sourceOut").value); } catch (_) {}
+  };
+
+  $("downloadBtn").onclick = () => {
+    const blob = new Blob([$("sourceOut").value], { type: "text/plain" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = state.name || "scene.bscene";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  $("importBtn").onclick = () => $("importFile").click();
+  $("importFile").onchange = (ev) => {
+    const f = ev.target.files[0];
+    if (!f) return;
+    f.text().then(txt => {
+      parseBasicBscene(txt, f.name);
+      syncInputsFromState();
+    });
+  };
+
+  function parseBasicBscene(txt, name) {
+    const clean = txt.replace(/#.*/g, "").replace(/\/\/.*/g, "");
+    const blockRe = /(\w+)\s*\{([^}]*)\}/g;
+    const next = JSON.parse(JSON.stringify(PRESETS.monolith));
+    next.name = name || "imported.bscene";
+    next.primitives = [];
+    let m;
+    while ((m = blockRe.exec(clean)) !== null) {
+      const kind = m[1], body = m[2].trim().split(/\s+/);
+      const kv = {};
+      for (let i = 0; i < body.length; i++) {
+        const k = body[i];
+        if (["pos","target","dir","size","repeat"].includes(k)) {
+          kv[k] = [parseFloat(body[i+1])||0, parseFloat(body[i+2])||0, parseFloat(body[i+3])||0];
+          i += 3;
+        } else if (k === "op") {
+          kv.op = body[i+1];
+          if (kv.op && kv.op.startsWith("smooth")) { kv.op_k = parseFloat(body[i+2])||0.15; i += 2; }
+          else i += 1;
+        } else {
+          kv[k] = body[i+1]; i += 1;
+        }
+      }
+      if (kind === "render") {
+        if (kv.width) next.render.width = Number(kv.width);
+        if (kv.height) next.render.height = Number(kv.height);
+        if (kv.fps) next.render.fps = Number(kv.fps);
+        if (kv.duration) next.render.duration = Number(kv.duration);
+        if (kv.loop !== undefined) next.render.loop = kv.loop === "true";
+        if (kv.dither) next.render.dither = kv.dither;
+        if (kv.hysteresis) next.render.hysteresis = Number(kv.hysteresis);
+        if (kv.max_steps) next.render.max_steps = Number(kv.max_steps);
+      } else if (kind === "camera") {
+        Object.assign(next.camera, {
+          path: kv.path || next.camera.path,
+          pos: kv.pos || next.camera.pos,
+          target: kv.target || next.camera.target,
+          speed: kv.speed ? Number(kv.speed) : next.camera.speed,
+          bob: kv.bob ? Number(kv.bob) : next.camera.bob,
+          sway: kv.sway ? Number(kv.sway) : next.camera.sway,
+          fov: kv.fov ? Number(kv.fov) : next.camera.fov,
+          radius: kv.radius ? Number(kv.radius) : next.camera.radius
+        });
+      } else if (kind === "light") {
+        Object.assign(next.light, {
+          dir: kv.dir || next.light.dir,
+          fog_density: kv.fog_density ? Number(kv.fog_density) : next.light.fog_density,
+          fog_bias: kv.fog_bias ? Number(kv.fog_bias) : next.light.fog_bias,
+          ambient: kv.ambient ? Number(kv.ambient) : next.light.ambient,
+          contrast: kv.contrast ? Number(kv.contrast) : next.light.contrast
+        });
+      } else if (kind === "biome") {
+        Object.assign(next.biome, {
+          kind: kv.kind || next.biome.kind,
+          seed: kv.seed ? Number(kv.seed) : next.biome.seed,
+          density: kv.density ? Number(kv.density) : next.biome.density,
+          wind: kv.wind ? Number(kv.wind) : next.biome.wind,
+          cell_size: kv.cell_size ? Number(kv.cell_size) : next.biome.cell_size,
+          corridor_width: kv.corridor_width ? Number(kv.corridor_width) : next.biome.corridor_width
+        });
+      } else if (["sphere","box","capsule","cylinder","cone","plane"].includes(kind)) {
+        next.primitives.push({
+          shape: kind,
+          pos: kv.pos || [0, kv.y ? Number(kv.y) : 0, 0],
+          size: kv.size || [Number(kv.radius)||0.8, Number(kv.height)||1.5, Number(kv.radius)||0.8],
+          op: kv.op || "union",
+          op_k: kv.op_k || 0.15,
+          repeat: kv.repeat || [0,0,0],
+          albedo: kv.albedo ? Number(kv.albedo) : 0.9
+        });
+      }
+    }
+    state = next;
+  }
+
+  syncInputsFromState();
+})();
+</script>
+</body>
+</html>

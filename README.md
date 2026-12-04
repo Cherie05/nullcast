@@ -1,0 +1,114 @@
+# bitframe
+
+A clean-room, CPU-only **1-bit (`0`/`1`) procedural SDF scene and streaming video engine** written in pure Rust (`std` only, zero external crates, `#![forbid(unsafe_code)]`).
+
+`bitframe` renders analytic signed distance fields directly into 1-bit packed bitplanes at interactive terminal frame rates while staying under **4 MB of runtime RSS**.
+
+---
+
+## Core Architecture
+
+- **Tile-Streaming Analytic SDF Kernel (`src/sdf.rs`, `src/accel.rs`, `src/render.rs`):** Renders `64×32` cache-resident tiles via work-stealing `std::thread::scope` threads, over-relaxed sphere tracing (`omega = 1.2` with safe step-back fallback), pixel-cone termination, soft penumbra shadows, and 3-tap AO. Bounded primitives use a contiguous pre-order flat BVH (`left = parent + 1`), while infinite `forest`, `tunnel`, `rain`, and `monolith` biomes use seam-free `3×3` cell-hashed domain repetition.
+- **Temporal Blue-Noise Quantizer (`src/quantize.rs`):** Combines an embedded `64×64` toroidal void-and-cluster blue-noise rank matrix (`4×4` Bayer optional) with a branchless temporal hysteresis deadband and MSB-first SWAR `u64` bit-packing.
+- **Streaming `.bvid` Codec (`src/codec.rs`):** O(1)-RAM encoder/decoder keeping only a 2-frame `prev`/`curr` packed bit-buffer (`Vec<u64>`), encoding periodic `I`-frames (`interval = 60`) and XOR-delta `P`-frames with adaptive zero-skip RLE and a `BVIX` trailing seek table. Includes pure-Rust FIPS 180-4 SHA-256 and Netpbm `P1`/`P4` `.pbm` diagnostics.
+- **Synchronized Terminal Presenter (`src/present.rs`):** Reuses a single pre-allocated byte buffer wrapped in **DEC Mode 2026** (`\x1b[?2026h` ... `\x1b[?2026l`), skips unchanged terminal rows via dirty-row XOR diffing, restores terminal state via RAII `Drop` and panic hooks, and outputs:
+  - `bin`: bright `1` / dim `0` glyphs
+  - `braille`: `2×4` Unicode Braille (`U+2800..U+28FF`, 8× effective density)
+  - `half`: `1×2` half-blocks (` `, `▀`, `▄`, `█`)
+- **Offline Scene & Camera Studio (`tools/studio.html`):** Single-file, zero-dependency light-themed visual `.bscene` editor and XZ/ZY trajectory previewer.
+
+---
+
+## Quickstart
+
+Build with the low-RAM workstation caps configured in `.cargo/config.toml`:
+
+```bash
+CARGO_BUILD_JOBS=2 nice -n 10 cargo build --release
+```
+
+### Live Terminal Playback
+
+```bash
+# Pure 0/1 mode
+./target/release/bitframe live scenes/forest_walk_30s.bscene --mode bin
+
+# 8x density Braille mode
+./target/release/bitframe live scenes/forest_walk_30s.bscene --mode braille --width 256 --height 144
+
+# Seamless looping scenes (press 'q' + Enter or Ctrl+C to quit)
+./target/release/bitframe live scenes/loop_rain_4s.bscene --mode bin
+./target/release/bitframe live scenes/loop_tunnel_4s.bscene --mode half --width 128 --height 72
+./target/release/bitframe live scenes/monolith_orbit_10s.bscene --mode braille --width 256 --height 144
+```
+
+### Bake, Stream Playback & Diagnostics
+
+```bash
+# Bake to streaming .bvid
+./target/release/bitframe bake scenes/forest_walk_30s.bscene -o forest.bvid
+
+# Stream playback from disk in O(1) memory
+./target/release/bitframe play forest.bvid --mode bin --loop
+
+# Export diagnostic 1-bit .pbm passes (depth.pbm, luma.pbm, dither.pbm)
+./target/release/bitframe inspect scenes/monolith_orbit_10s.bscene --frame 0 --out-dir diag/
+
+# Measure live frame time, bake speed, compression, and -t 1 == -t 4 SHA-256 determinism
+./target/release/bitframe bench scenes/forest_walk_30s.bscene
+```
+
+---
+
+## Canonical Scenes & Measured Benchmarks
+
+Measured with `./bench.sh` (release build, `CARGO_BUILD_JOBS=2`, zero external crates):
+
+| Scene | Resolution | Frames | Live Rate | Bake (`-t 4`) | `.bvid` Size | `-t 1 == -t 4` SHA-256 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `scenes/forest_walk_30s.bscene` | `128×36` | `900 @ 30fps` | `173.6 fps` (`5.76 ms/f`) | `5.21 s` | `74,870 B` (`6.92×`) | Match |
+| `scenes/loop_rain_4s.bscene` | `128×36` | `120 @ 30fps` | `107.4 fps` (`9.31 ms/f`) | `1.11 s` | `5,628 B` (`12.28×`) | Match |
+| `scenes/loop_tunnel_4s.bscene` | `128×36` | `120 @ 30fps` | `683.1 fps` (`1.46 ms/f`) | `0.17 s` | `9,135 B` (`7.57×`) | Match |
+| `scenes/monolith_orbit_10s.bscene` | `128×36` | `300 @ 30fps` | `149.4 fps` (`6.69 ms/f`) | `2.01 s` | `13,727 B` (`12.59×`) | Match |
+
+Peak RSS during 900-frame `forest_walk_30s.bscene` bakes: **~3.3 MB** (`3,304 KB` at `128×36`, `3,284 KB` at `256×144`).
+
+---
+
+## Testing & Verification
+
+See [TESTING.md](TESTING.md) for the 4-tier verification suite, or run the full automated gate:
+
+```bash
+./bench.sh
+```
+
+Or run only unit & integration tests:
+
+```bash
+CARGO_BUILD_JOBS=2 cargo test -- --test-threads=2
+```
+
+---
+
+## Repository Layout
+
+```text
+.cargo/config.toml         # Compiler job cap (jobs = 2)
+Cargo.toml                 # Zero external dependencies; thin LTO release profile
+src/
+  lib.rs                   # #![forbid(unsafe_code)], shared errors & modes
+  main.rs                  # CLI subcommands (live, bake, play, inspect, bench)
+  math.rs                  # Vec3, Aabb, CameraBasis, integer hashes, loop phase
+  dsl.rs                   # .bscene parser, ceilings, path traversal checks
+  sdf.rs                   # Analytic SDFs, CSG, 3x3 seam-free infinite biomes
+  accel.rs                 # Contiguous pre-order FlatBvh + scene compiler
+  render.rs                # Work-stealing tile renderer, sphere tracer, camera rigs
+  quantize.rs              # 64x64 blue-noise + Bayer LUTs, hysteresis, SWAR u64
+  codec.rs                 # Streaming .bvid RLE/XOR codec, seek table, PBM, SHA-256
+  present.rs               # DEC Mode 2026 terminal presenter & dirty-row XOR diff
+scenes/                    # 4 canonical .bscene scenes
+tools/studio.html          # Zero-dependency offline .bscene visual editor
+TESTING.md                 # 4-tier testing & visual defect catalogue
+bench.sh                   # Automated test, benchmark, RSS & determinism suite
+```

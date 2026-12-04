@@ -1,0 +1,80 @@
+# loop_rain_4s.bscene
+# 4-second seamless looping night rain scene with silhouetted gate and rippling ground.
+
+render {
+    width 128
+    height 36
+    fps 30
+    duration 4.0
+    loop true
+    dither blue
+    hysteresis 0.05
+    max_steps 64
+    max_dist 48.0
+}
+
+camera {
+    path static
+    pos 0.0 1.55 6.4
+    target 0.0 1.40 0.0
+    fov 56.0
+}
+
+light {
+    dir 0.32 0.82 -0.48
+    fog_density 0.055
+    fog_bias 0.14
+    ambient 0.22
+    shadow_softness 7.0
+    ao_strength 0.40
+    contrast 1.25
+}
+
+biome {
+    kind rain
+    seed 4049
+    density 0.82
+    wind 0.45
+    cell_size 2.6
+    ground_y 0.0
+}
+
+# Silhouetted minimalist shrine-gate frame catching backlight against night rain
+cylinder {
+    pos -1.45 1.45 0.0
+    radius 0.17
+    height 2.9
+    op union
+    albedo 0.88
+}
+
+cylinder {
+    pos 1.45 1.45 0.0
+    radius 0.17
+    height 2.9
+    op union
+    albedo 0.88
+}
+
+box {
+    pos 0.0 2.75 0.0
+    size 3.9 0.26 0.34
+    round 0.04
+    op smooth_union 0.12
+    albedo 0.94
+}
+
+box {
+    pos 0.0 2.22 0.0
+    size 3.2 0.16 0.24
+    round 0.02
+    op union
+    albedo 0.90
+}
+
+sphere {
+    pos -2.55 0.68 1.2
+    radius 0.48
+    op smooth_union 0.18
+    albedo 0.82
+}

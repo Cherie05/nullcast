@@ -1,0 +1,74 @@
+# TESTING.md — 4-Tier Verification & Visual Defect Catalogue
+
+All builds and test runs follow the low-RAM workstation guardrails:
+
+```bash
+CARGO_BUILD_JOBS=2 nice -n 10 cargo test -- --test-threads=2
+```
+
+---
+
+## Tier 1 — Defect-Signature Unit Tests
+
+1. **DSL Ceilings, Post-Override Validation & Path Safety (`src/dsl.rs`):**
+   - Rejects malformed blocks, `NaN`/`Inf`, `width % 64 != 0`, `width * height > 2_000_000`, `frames > 18_000`, `primitives > 4096`, `max_steps > 160`.
+   - Re-validates ceilings *after* CLI flag overrides (`--width`, `--height`, `--fps`).
+   - Rejects `..` path traversal on output paths (`-o`, `--out-dir`).
+2. **Flat Pre-Order BVH vs Brute-Force Parity (`src/accel.rs`):**
+   - Compares `FlatBvh::query` against sequential brute-force `min` across **3,600** exterior, surface, and deep-interior points across 180 rotated primitives (`Sphere`, `Box`, `Capsule`, `Cylinder`, `Cone`).
+   - Verifies BVH cleanly bypasses infinite `Plane`, `repeat`, and procedural `Biome` fields while keeping exact CSG operator order.
+3. **Cell-Boundary Seam Continuity (`src/sdf.rs`):**
+   - Samples `±eps` across `cell_size` boundaries in `Forest`, `Tunnel`, and `Rain` biomes (`|d(p + eps) - d(p - eps)| <= 2.5 * eps`).
+4. **Loop Phase Wrap (`src/render.rs`):**
+   - Confirms `frame 0` and `frame N` produce bit-identical `luma` and `depth` buffers for `Orbit` and `Tunnel` loop rigs.
+5. **Temporal Hysteresis & SWAR Packing (`src/quantize.rs`):**
+   - Verifies embedded `64×64` void-and-cluster blue-noise table is an exact permutation of `0..4095`.
+   - Confirms `hysteresis` deadband suppresses sub-pixel oscillation (`0` flips inside deadband) while pure black (`0.0`) and pure white (`1.0`) never latch.
+6. **Terminal Presenter Diffing & Framing (`src/present.rs`):**
+   - Confirms DEC Mode 2026 (`\x1b[?2026h` ... `\x1b[?2026l`) wraps every update.
+   - Verifies dirty-row XOR diffing reduces emitted stdout bytes by `>= 40%` on static-sky scenes across `bin`, `half`, and `braille` modes.
+
+---
+
+## Tier 2 — Bit-Identical Determinism Gate
+
+Baking any scene with `-t 1` and `-t 4` MUST emit identical `.bvid` SHA-256 digests:
+
+```bash
+./target/release/bitframe bench scenes/forest_walk_30s.bscene
+./target/release/bitframe bench scenes/loop_rain_4s.bscene
+./target/release/bitframe bench scenes/loop_tunnel_4s.bscene
+./target/release/bitframe bench scenes/monolith_orbit_10s.bscene
+```
+
+Each run asserts `sha256(-t 1) == sha256(-t 4)` directly using the built-in FIPS 180-4 SHA-256 implementation.
+
+---
+
+## Tier 3 — Streaming Memory & Codec Metrics
+
+* **Streaming Memory Ceiling (< 32 MB RSS):** `bake` and `play` keep only a 2-frame packed bitplane pair (`prev`, `curr: Vec<u64>`) and reusable tile/codec buffers. Verify via `/usr/bin/time -v`:
+  ```bash
+  /usr/bin/time -v ./target/release/bitframe bake scenes/forest_walk_30s.bscene -o /tmp/forest.bvid
+  ```
+* **Lossless 900-Frame Round-Trip & Seek Table:** `codec::tests::lossless_900_frame_codec_roundtrip_and_seek` verifies all 900 encoded frames (`I` every 60 frames + `P` XOR-delta + adaptive zero-skip RLE) decode bit-for-bit and random-access seek via the `BVIX` trailing seek table.
+
+---
+
+## Tier 4 — Visual Defect Catalogue (`bitframe inspect`)
+
+Dump diagnostic `.pbm` (`P4` 1-bit) passes for any frame:
+
+```bash
+./target/release/bitframe inspect scenes/forest_walk_30s.bscene --frame 0 --out-dir /tmp/diag
+```
+
+Inspect the three generated passes (`depth.pbm`, `luma.pbm`, `dither.pbm`):
+
+| Symptom | Diagnostic Pass Check | Root Cause & Fix |
+| --- | --- | --- |
+| **Sliced tree / clipped wall along a straight line** | Visible step discontinuity in `depth.pbm` | Cell boundary seam (`3×3` neighbor reach exceeded); tighten `max_tree_reach` or increase `cell_size`. |
+| **Camera pops at loop seam** | Diff `frame 0` vs `frame N` `depth.pbm` | Non-integer cycle count or unwrapped camera Z travel; ensure `loop true` and integer `cells_per_loop`. |
+| **Silhouettes lost in fog or flat grey** | Muddy foreground/sky in `luma.pbm` | Adjust `light.fog_density`, `light.fog_bias`, or `light.contrast`. |
+| **Foliage shimmering / boiling in motion** | Speckled flicker in `dither.pbm` across consecutive frames | Increase `render.hysteresis` (`0.06..0.12`) or switch `dither` to `blue`. |
+| **Plaid checkerboard texture on gradients** | Regular grid pattern in `dither.pbm` | Scene configured with `dither bayer`; switch to `dither blue`. |

@@ -1,0 +1,104 @@
+# monolith_orbit_10s.bscene
+# 10-second seamless orbital showcase of analytic CSG primitives, smooth unions, and soft shadows.
+
+render {
+    width 128
+    height 36
+    fps 30
+    duration 10.0
+    loop true
+    dither blue
+    hysteresis 0.06
+    max_steps 96
+    max_dist 72.0
+}
+
+camera {
+    path orbit
+    pos 0.0 2.45 7.2
+    target 0.0 1.45 0.0
+    radius 7.2
+    speed 1.0
+    bob 0.18
+    fov 54.0
+}
+
+light {
+    dir 0.52 0.76 -0.38
+    fog_density 0.028
+    fog_bias 0.18
+    ambient 0.20
+    shadow_softness 10.0
+    ao_strength 0.50
+    contrast 1.20
+}
+
+biome {
+    kind monolith
+    seed 9001
+    density 0.55
+    wind 0.15
+    cell_size 7.0
+    ground_y 0.0
+}
+
+# Stepped plinth base
+box {
+    pos 0.0 0.25 0.0
+    size 3.6 0.50 3.6
+    round 0.06
+    op union
+    albedo 0.85
+}
+
+# Central towering brutalist slab
+box {
+    pos 0.0 2.15 0.0
+    size 1.65 3.6 1.65
+    round 0.08
+    op smooth_union 0.22
+    albedo 0.95
+}
+
+# Sculpted cylindrical aperture carved through the core
+sphere {
+    pos 0.0 2.05 0.0
+    radius 1.05
+    op smooth_subtract 0.18
+    albedo 0.95
+}
+
+# Floating core orb inside the carved aperture
+sphere {
+    pos 0.0 2.05 0.0
+    radius 0.52
+    op union
+    albedo 1.0
+}
+
+# Flanking inclined capsule buttress & crown cone spire
+capsule {
+    pos -1.55 1.35 0.0
+    a 0.35 1.15 0.0
+    b -0.35 -1.10 0.0
+    radius 0.28
+    op smooth_union 0.16
+    albedo 0.88
+}
+
+capsule {
+    pos 1.55 1.35 0.0
+    a -0.35 1.15 0.0
+    b 0.35 -1.10 0.0
+    radius 0.28
+    op smooth_union 0.16
+    albedo 0.88
+}
+
+cone {
+    pos 0.0 4.35 0.0
+    radius 0.72
+    height 1.15
+    op smooth_union 0.12
+    albedo 0.98
+}

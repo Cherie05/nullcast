@@ -1,0 +1,44 @@
+# forest_walk_30s.bscene
+# 30-second winding misty conifer forest walk with dappled path and gentle gait bob.
+
+render {
+    width 128
+    height 36
+    fps 30
+    duration 30.0
+    loop false
+    dither blue
+    hysteresis 0.08
+    max_steps 96
+    max_dist 64.0
+}
+
+camera {
+    path walk
+    pos 0.0 1.65 0.0
+    target 0.0 1.45 -4.8
+    speed 1.85
+    bob 0.08
+    sway 0.35
+    fov 58.0
+}
+
+light {
+    dir 0.45 0.78 -0.42
+    fog_density 0.048
+    fog_bias 0.78
+    ambient 0.18
+    shadow_softness 8.0
+    ao_strength 0.45
+    contrast 1.18
+}
+
+biome {
+    kind forest
+    seed 1337
+    density 0.85
+    wind 0.65
+    cell_size 4.5
+    corridor_width 2.5
+    ground_y 0.0
+}

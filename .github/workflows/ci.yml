@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+
+jobs:
+  test-and-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run test suite
+        run: cargo test -- --test-threads=2
+      - name: Build release binary
+        run: cargo build --release
+      - name: Verify determinism and loop parity
+        run: |
+          ./target/release/bitframe bench scenes/loop_tunnel_4s.bscene
+          ./target/release/bitframe bench scenes/monolith_orbit_10s.bscene
