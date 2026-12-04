@@ -43,10 +43,26 @@
 
 ## Quickstart
 
-Build with the low-RAM workstation caps configured in `.cargo/config.toml`:
+### Prebuilt Installers (SHA-256 Verified)
+
+**Linux / macOS:**
 
 ```bash
-CARGO_BUILD_JOBS=2 nice -n 10 cargo build --release
+curl -fsSL https://raw.githubusercontent.com/Cherie05/nullcast/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Cherie05/nullcast/main/install.ps1 | iex
+```
+
+### Build from Source
+
+Build with the cgroup-capped low-RAM wrapper (or `CARGO_BUILD_JOBS=2`):
+
+```bash
+./scripts/safe-cargo.sh build --release
 ```
 
 ### Live Terminal Playback
@@ -132,6 +148,14 @@ src/
   present.rs               # DEC Mode 2026 terminal presenter & dirty-row XOR diff
 scenes/                    # 4 canonical .bscene scenes
 tools/studio.html          # Zero-dependency offline .bscene visual editor
+install.sh / install.ps1   # SHA-256 verified prebuilt binary installers
+scripts/safe-cargo.sh      # Low-RAM cgroup-capped cargo wrapper
+LICENSE                    # MIT License
 TESTING.md                 # 4-tier testing & visual defect catalogue
 bench.sh                   # Automated test, benchmark, RSS & determinism suite
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).
+

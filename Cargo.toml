@@ -2,6 +2,7 @@
 name = "bitframe"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Clean-room CPU-only 1-bit procedural SDF scene and streaming video engine"
 
 [dependencies]
