@@ -5,6 +5,7 @@
 # Generated diagnostic and baked media outputs
 *.bvid
 *.pbm
+*.ppm
 *.tmp
 tools/bitframe.wasm
 

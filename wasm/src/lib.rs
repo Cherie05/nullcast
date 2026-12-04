@@ -3,15 +3,18 @@
 use std::sync::Mutex;
 
 use bitframe::accel::SceneAccel;
-use bitframe::dsl::{parse_scene, SceneSpec};
+use bitframe::color::Rgb;
+use bitframe::dsl::{parse_scene, PipelineKind, SceneSpec};
+use bitframe::layers::{render_color_frame, ColorRenderScratch};
 use bitframe::render::{render_temporal_frame, TemporalState, TILE_W};
 
 const MAX_WASM_SCENE_BYTES: usize = 256 * 1024;
 
 struct LoadedScene {
     spec: SceneSpec,
-    accel: SceneAccel,
-    temporal: TemporalState,
+    accel: Option<SceneAccel>,
+    temporal: Option<TemporalState>,
+    color_scratch: Option<ColorRenderScratch>,
     last_frame: Option<u32>,
 }
 
@@ -69,14 +72,21 @@ pub extern "C" fn bf_parse_scene(len: u32) -> i32 {
             Ok(spec) => {
                 let w = spec.render.width;
                 let h = spec.render.height;
-                let accel = SceneAccel::compile(&spec);
-                let temporal = TemporalState::new(w, h);
+                let (accel, temporal, color_scratch) = match spec.render.pipeline {
+                    PipelineKind::Color => (None, None, Some(ColorRenderScratch::new(w, h))),
+                    PipelineKind::OneBit => (
+                        Some(SceneAccel::compile(&spec)),
+                        Some(TemporalState::new(w, h)),
+                        None,
+                    ),
+                };
                 let rgba_len = (w as usize) * (h as usize) * 4;
                 eng.rgba_buf.resize(rgba_len, 0);
                 eng.scene = Some(LoadedScene {
                     spec,
                     accel,
                     temporal,
+                    color_scratch,
                     last_frame: None,
                 });
                 eng.error_buf.clear();
@@ -90,56 +100,104 @@ pub extern "C" fn bf_parse_scene(len: u32) -> i32 {
     })
 }
 
-/// Render frame `frame` (wrapped cleanly mod `frame_count`) into RGBA pixels (`1`/`0` bitplane).
+fn render_loaded_rgba(eng: &mut WasmEngine, frame: u32) -> i32 {
+    let Some(loaded) = eng.scene.as_mut() else {
+        set_error(eng, "no scene loaded");
+        return 0;
+    };
+    let fc = loaded.spec.frame_count().max(1);
+    let idx = frame % fc;
+    let w = loaded.spec.render.width as usize;
+    let h = loaded.spec.render.height as usize;
+
+    eng.rgba_buf.resize(w * h * 4, 255);
+
+    if loaded.spec.render.pipeline == PipelineKind::Color {
+        let scratch = loaded
+            .color_scratch
+            .get_or_insert_with(|| ColorRenderScratch::new(w as u32, h as u32));
+        render_color_frame(&loaded.spec, idx, 1, scratch);
+        for (px_dst, &lin) in eng
+            .rgba_buf
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(scratch.frame.rgb.iter())
+        {
+            let [sr, sg, sb] = Rgb::from_arr(lin).to_srgb_u8();
+            px_dst[0] = sr;
+            px_dst[1] = sg;
+            px_dst[2] = sb;
+            px_dst[3] = 255;
+        }
+        loaded.last_frame = Some(idx);
+        return 1;
+    }
+
+    let sequential = loaded.last_frame.is_some_and(|lf| {
+        idx == lf.wrapping_add(1)
+            || (lf + 1 == fc && idx == 0 && loaded.spec.render.looping)
+    });
+    let accel = loaded
+        .accel
+        .get_or_insert_with(|| SceneAccel::compile(&loaded.spec));
+    let temporal = loaded
+        .temporal
+        .get_or_insert_with(|| TemporalState::new(w as u32, h as u32));
+    if loaded.last_frame.is_some() && !sequential {
+        *temporal = TemporalState::new(w as u32, h as u32);
+    }
+
+    let cam = render_temporal_frame(&loaded.spec, accel, idx, 1, temporal);
+    let stride_words = w / TILE_W;
+
+    for y in 0..h {
+        for tx in 0..stride_words {
+            let word = temporal.curr_bits[y * stride_words + tx];
+            for lx in 0..TILE_W {
+                let on = ((word >> (63 - lx)) & 1) != 0;
+                let off = (y * w + tx * TILE_W + lx) * 4;
+                if on {
+                    eng.rgba_buf[off] = 245;
+                    eng.rgba_buf[off + 1] = 245;
+                    eng.rgba_buf[off + 2] = 242;
+                } else {
+                    eng.rgba_buf[off] = 17;
+                    eng.rgba_buf[off + 1] = 17;
+                    eng.rgba_buf[off + 2] = 17;
+                }
+                eng.rgba_buf[off + 3] = 255;
+            }
+        }
+    }
+
+    temporal.advance(cam);
+    loaded.last_frame = Some(idx);
+    1
+}
+
+/// Render frame `frame` (wrapped cleanly mod `frame_count`) into RGBA pixels (`1bit` or `color`).
 /// Returns `1` on success, `0` if no valid scene is loaded.
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn bf_render_frame(frame: u32) -> i32 {
-    with_engine(|eng| {
-        let Some(loaded) = eng.scene.as_mut() else {
-            set_error(eng, "no scene loaded");
-            return 0;
-        };
-        let fc = loaded.spec.frame_count().max(1);
-        let idx = frame % fc;
-        let w = loaded.spec.render.width as usize;
-        let h = loaded.spec.render.height as usize;
+    with_engine(|eng| render_loaded_rgba(eng, frame))
+}
 
-        let sequential = loaded.last_frame.is_some_and(|lf| {
-            idx == lf.wrapping_add(1)
-                || (lf + 1 == fc && idx == 0 && loaded.spec.render.looping)
-        });
-        if loaded.last_frame.is_some() && !sequential {
-            loaded.temporal = TemporalState::new(w as u32, h as u32);
-        }
+/// Render frame `frame` into the truecolor/1-bit RGBA staging buffer (`w * h * 4` bytes).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn bf_render_rgba_frame(frame: u32) -> i32 {
+    with_engine(|eng| render_loaded_rgba(eng, frame))
+}
 
-        let cam = render_temporal_frame(&loaded.spec, &loaded.accel, idx, 1, &mut loaded.temporal);
-        let stride_words = w / TILE_W;
-        eng.rgba_buf.resize(w * h * 4, 255);
-
-        for y in 0..h {
-            for tx in 0..stride_words {
-                let word = loaded.temporal.curr_bits[y * stride_words + tx];
-                for lx in 0..TILE_W {
-                    let on = ((word >> (63 - lx)) & 1) != 0;
-                    let off = (y * w + tx * TILE_W + lx) * 4;
-                    if on {
-                        eng.rgba_buf[off] = 245;
-                        eng.rgba_buf[off + 1] = 245;
-                        eng.rgba_buf[off + 2] = 242;
-                    } else {
-                        eng.rgba_buf[off] = 17;
-                        eng.rgba_buf[off + 1] = 17;
-                        eng.rgba_buf[off + 2] = 17;
-                    }
-                    eng.rgba_buf[off + 3] = 255;
-                }
-            }
-        }
-
-        loaded.temporal.advance(cam);
-        loaded.last_frame = Some(idx);
-        1
+/// Returns active pipeline kind: `0` for `1bit` (or unloaded), `1` for `color`.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn bf_pipeline_kind() -> u32 {
+    with_engine(|eng| match eng.scene.as_ref() {
+        Some(s) if s.spec.render.pipeline == PipelineKind::Color => 1,
+        _ => 0,
     })
 }
 
@@ -231,5 +289,34 @@ sphere { pos 0 1 0 radius 0.9 }
             let has_bright = eng.rgba_buf.as_chunks::<4>().0.iter().any(|px| px[0] == 245);
             assert!(has_dark && has_bright, "expected crisp 1-bit contrast in RGBA output");
         });
+    }
+
+    #[test]
+    fn wasm_abi_renders_color_lakeside_and_waterfall_rgba_frames() {
+        for preset in ["lakeside_seasons", "weather_waterfall"] {
+            let src = format!(
+                "\
+pipeline color
+scene_preset {preset}
+render {{ width 160 height 90 fps 30 duration 2 loop true }}
+atmosphere {{ seed 2026 wind 0.6 }}
+"
+            );
+            assert_eq!(load_test_scene(&src), 1, "parse failed for {preset}");
+            assert_eq!(bf_pipeline_kind(), 1);
+            assert_eq!(bf_width(), 160);
+            assert_eq!(bf_height(), 90);
+            assert_eq!(bf_render_rgba_frame(12), 1);
+            assert_eq!(bf_get_frame_len(), 160 * 90 * 4);
+            with_engine(|eng| {
+                let has_color = eng
+                    .rgba_buf
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|px| px[0] != px[1] || px[1] != px[2]);
+                assert!(has_color, "expected non-monochrome truecolor RGBA for {preset}");
+            });
+        }
     }
 }

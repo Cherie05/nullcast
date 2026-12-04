@@ -12,11 +12,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bitframe::accel::SceneAccel;
 use bitframe::codec::{
     bake_scene_to_bvid_with, bake_scene_to_writer_with, inspect_bvid_file, inspect_bvid_stream,
-    pack_diagnostic_bayer, sha256_file, write_pbm_p4, BvidReader, BvidStreamReader, BVID_MAGIC,
+    pack_diagnostic_bayer, sha256_file, write_pbm_p4, BvidReader, BvidStreamReader, Sha256,
+    BVID_MAGIC,
 };
-use bitframe::dsl::{load_scene_file, validate_output_path, DitherKind, SceneSpec};
-use bitframe::gif::GifWriter;
-use bitframe::ingest::{ingest_dir_to_path_or_stdout, ingest_stream_to_path_or_stdout, IngestConfig};
+use bitframe::color::ColorFrame;
+use bitframe::dsl::{load_scene_file, validate_output_path, DitherKind, PipelineKind, SceneSpec};
+use bitframe::gif::{GifColorWriter, GifWriter};
+use bitframe::ingest::{
+    ingest_dir_to_path_or_stdout, ingest_stream_to_path_or_stdout, ingest_to_color_gif,
+    ingest_to_live_color, IngestConfig, IngestFilter,
+};
+use bitframe::layers::{render_color_frame, ColorRenderScratch};
 use bitframe::present::{
     detect_sync_support, restore_stty_if_saved, spawn_input_listener, FramePacer, InputEvent,
     Presenter, RawInputGuard, TerminalGuard,
@@ -33,13 +39,13 @@ const SPEEDS: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
 enum Command {
     Live {
         scene: PathBuf,
-        mode: PresentMode,
+        mode: Option<PresentMode>,
         sync: SyncMode,
         overrides: CliOverrides,
     },
     Watch {
         scene: PathBuf,
-        mode: PresentMode,
+        mode: Option<PresentMode>,
         sync: SyncMode,
         overrides: CliOverrides,
     },
@@ -72,7 +78,10 @@ enum Command {
     },
     Ingest {
         input: PathBuf,
-        out: PathBuf,
+        out: Option<PathBuf>,
+        mode: Option<PresentMode>,
+        sync: SyncMode,
+        scale: u32,
         config: IngestConfig,
     },
     Bench {
@@ -87,11 +96,11 @@ fn print_usage() {
 bitframe - CPU-only 1-bit procedural SDF scene and streaming video engine
 
 USAGE:
-    bitframe live <scene.bscene> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
-    bitframe watch <scene.bscene> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
+    bitframe live <scene.bscene> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
+    bitframe watch <scene.bscene> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
     bitframe bake <scene.bscene> -o <out.bvid|-> [--codec v2|v1] [--reproject on|off] [--threads|-t N] [--width W] [--height H] [--fps N]
-    bitframe play <in.bvid|-> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--loop]
-    bitframe ingest <frames_dir|-> -o <out.bvid|-> [--fps N] [--width W --height H] [--frames N] [--dither blue|bayer] [--codec v2|v1] [--hysteresis F] [--contrast F] [--raw-gray] [--loop]
+    bitframe play <in.bvid|-> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--loop]
+    bitframe ingest <frames_dir|-> [-o <out.bvid|out.gif|-> | --mode ascii-rgb|half|kitty] [--filter none|painterly] [--fps N] [--width W --height H] [--frames N] [--scale 1|2|3] [--sync auto|on|off] [--dither blue|bayer] [--codec v2|v1] [--hysteresis F] [--contrast F] [--raw-gray] [--loop]
     bitframe export <in.bvid|scene.bscene> -o <out.gif> [--scale 1|2|3] [--loop] [--threads|-t N]
     bitframe inspect <scene.bscene> --frame F --out-dir <dir>
     bitframe inspect-bvid <in.bvid|->
@@ -136,12 +145,12 @@ fn parse_bool_flag(flag: &str, val: Option<String>) -> Result<bool> {
 fn parse_live_like_args<I>(
     sub: &str,
     mut args: I,
-) -> Result<(PathBuf, PresentMode, SyncMode, CliOverrides)>
+) -> Result<(PathBuf, Option<PresentMode>, SyncMode, CliOverrides)>
 where
     I: Iterator<Item = String>,
 {
     let mut scene: Option<PathBuf> = None;
-    let mut mode = PresentMode::Bin;
+    let mut mode: Option<PresentMode> = None;
     let mut sync = SyncMode::Auto;
     let mut overrides = CliOverrides::default();
 
@@ -149,7 +158,7 @@ where
         match arg.as_str() {
             "--mode" => {
                 let v = parse_string_arg("--mode", args.next())?;
-                mode = PresentMode::parse(&v)?;
+                mode = Some(PresentMode::parse(&v)?);
             }
             "--sync" => {
                 let v = parse_string_arg("--sync", args.next())?;
@@ -294,12 +303,43 @@ where
         "ingest" => {
             let mut input: Option<PathBuf> = None;
             let mut out: Option<PathBuf> = None;
+            let mut mode: Option<PresentMode> = None;
+            let mut sync = SyncMode::Auto;
+            let mut scale = 1u32;
             let mut config = IngestConfig::default();
 
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "-o" | "--out" => {
                         out = Some(PathBuf::from(parse_string_arg(&arg, args.next())?));
+                    }
+                    "--mode" => {
+                        let v = parse_string_arg("--mode", args.next())?;
+                        let parsed = PresentMode::parse(&v)?;
+                        match parsed {
+                            PresentMode::AsciiRgb | PresentMode::Half | PresentMode::Kitty => {
+                                mode = Some(parsed);
+                            }
+                            _ => {
+                                return Err(Error::Cli(format!(
+                                    "ingest --mode '{v}' must be one of: ascii-rgb|half|kitty"
+                                )));
+                            }
+                        }
+                    }
+                    "--sync" => {
+                        let v = parse_string_arg("--sync", args.next())?;
+                        sync = SyncMode::parse(&v)?;
+                    }
+                    "--scale" => {
+                        scale = parse_u32_arg("--scale", args.next())?;
+                        if !(1..=3).contains(&scale) {
+                            return Err(Error::Cli("--scale must be 1, 2, or 3".into()));
+                        }
+                    }
+                    "--filter" => {
+                        let v = parse_string_arg("--filter", args.next())?;
+                        config.filter = IngestFilter::parse(&v)?;
                     }
                     "--fps" => config.fps = parse_u32_arg("--fps", args.next())?,
                     "--width" => config.width = Some(parse_u32_arg("--width", args.next())?),
@@ -343,9 +383,31 @@ where
 
             let input =
                 input.ok_or_else(|| Error::Cli("ingest requires <frames_dir|->".into()))?;
-            let out = out.ok_or_else(|| Error::Cli("ingest requires -o <out.bvid|->".into()))?;
-            config.validate()?;
-            Ok(Command::Ingest { input, out, config })
+            if out.is_none() && mode.is_none() {
+                return Err(Error::Cli(
+                    "ingest requires -o <out.bvid|out.gif|-> or --mode <ascii-rgb|half|kitty>"
+                        .into(),
+                ));
+            }
+            if out.is_some() && mode.is_some() {
+                return Err(Error::Cli(
+                    "ingest cannot combine -o <out> and --mode <mode>".into(),
+                ));
+            }
+            let is_gif_out = out
+                .as_ref()
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+            config.validate_with_mode(mode.is_some() || is_gif_out)?;
+            Ok(Command::Ingest {
+                input,
+                out,
+                mode,
+                sync,
+                scale,
+                config,
+            })
         }
         "export" => {
             let mut input: Option<PathBuf> = None;
@@ -472,12 +534,30 @@ fn mode_label(mode: PresentMode) -> &'static str {
         PresentMode::Half => "half",
         PresentMode::Sixel => "sixel",
         PresentMode::Kitty => "kitty",
+        PresentMode::AsciiRgb => "ascii-rgb",
     }
 }
 
 fn save_snapshot(frame: u32, width: u32, height: u32, curr: &[u64]) -> Result<String> {
     let name = format!("snapshot_f{frame}.pbm");
     write_pbm_p4(Path::new(&name), width, height, curr, true)?;
+    Ok(format!("saved {name}"))
+}
+
+fn save_color_snapshot(frame: u32, cf: &ColorFrame) -> Result<String> {
+    let name = format!("snapshot_f{frame}.ppm");
+    let path = Path::new(&name);
+    validate_output_path(path)?;
+    let mut file = File::create(path)?;
+    writeln!(file, "P6\n{} {}\n255", cf.w, cf.h)?;
+    let mut row = Vec::with_capacity((cf.w as usize) * 3);
+    for y in 0..(cf.h as usize) {
+        row.clear();
+        for x in 0..(cf.w as usize) {
+            row.extend_from_slice(&cf.get_rgb(x, y).to_srgb_u8());
+        }
+        file.write_all(&row)?;
+    }
     Ok(format!("saved {name}"))
 }
 
@@ -567,7 +647,7 @@ fn is_bvid_input(path: &Path) -> bool {
 
 fn run_live_or_watch(
     scene_path: PathBuf,
-    initial_mode: PresentMode,
+    explicit_mode: Option<PresentMode>,
     sync_mode: SyncMode,
     overrides: CliOverrides,
     hot_reload: bool,
@@ -575,10 +655,33 @@ fn run_live_or_watch(
     let mut reloader = HotReloader::new(scene_path, overrides.clone())?;
     let mut spec = reloader.active_spec.clone();
     let threads = resolve_thread_count(overrides.threads);
-    let mut accel = SceneAccel::compile(&spec);
+    let mut is_color = spec.render.pipeline == PipelineKind::Color;
+    let initial_mode = explicit_mode.unwrap_or(if is_color {
+        PresentMode::AsciiRgb
+    } else {
+        PresentMode::Bin
+    });
+
+    let mut accel = if !is_color {
+        Some(SceneAccel::compile(&spec))
+    } else {
+        None
+    };
 
     let mut cur_dims = (spec.render.width, spec.render.height);
-    let mut temporal = TemporalState::new(spec.render.width, spec.render.height);
+    let mut temporal = if !is_color {
+        Some(TemporalState::new(spec.render.width, spec.render.height))
+    } else {
+        None
+    };
+    let mut color_scratch = if is_color {
+        Some(ColorRenderScratch::new(
+            spec.render.width,
+            spec.render.height,
+        ))
+    } else {
+        None
+    };
 
     let sync_enabled = detect_sync_support(sync_mode);
     install_panic_terminal_restore();
@@ -641,12 +744,19 @@ fn run_live_or_watch(
                 }
                 InputEvent::Snapshot => {
                     if have_frame {
-                        let msg = save_snapshot(
-                            frame,
-                            spec.render.width,
-                            spec.render.height,
-                            &temporal.prev_bits,
-                        )?;
+                        let msg = if is_color {
+                            save_color_snapshot(
+                                frame,
+                                &color_scratch.as_ref().expect("color scratch").frame,
+                            )?
+                        } else {
+                            save_snapshot(
+                                frame,
+                                spec.render.width,
+                                spec.render.height,
+                                &temporal.as_ref().expect("temporal").prev_bits,
+                            )?
+                        };
                         hud_notice = Some((msg, Instant::now()));
                         need_present = true;
                     }
@@ -663,13 +773,25 @@ fn run_live_or_watch(
 
         if hot_reload && reloader.poll_if_due() {
             spec = reloader.active_spec.clone();
-            accel = SceneAccel::compile(&spec);
+            is_color = spec.render.pipeline == PipelineKind::Color;
+            accel = if !is_color {
+                Some(SceneAccel::compile(&spec))
+            } else {
+                None
+            };
             let new_dims = (spec.render.width, spec.render.height);
             if new_dims != cur_dims {
                 cur_dims = new_dims;
-                temporal = TemporalState::new(spec.render.width, spec.render.height);
                 presenter.resize(spec.render.width, spec.render.height);
                 have_frame = false;
+            }
+            if is_color {
+                let cs = color_scratch.get_or_insert_with(|| {
+                    ColorRenderScratch::new(spec.render.width, spec.render.height)
+                });
+                cs.frame.resize(spec.render.width, spec.render.height);
+            } else {
+                temporal = Some(TemporalState::new(spec.render.width, spec.render.height));
             }
             let fc = spec.frame_count();
             frame = frame.min(fc.saturating_sub(1));
@@ -689,8 +811,15 @@ fn run_live_or_watch(
 
         if !paused || need_render || need_present {
             if !paused || need_render || !have_frame {
-                let cam = render_temporal_frame(&spec, &accel, frame, threads, &mut temporal);
-                temporal.advance(cam);
+                if is_color {
+                    let cs = color_scratch.as_mut().expect("color scratch");
+                    render_color_frame(&spec, frame, threads, cs);
+                } else {
+                    let a = accel.as_ref().expect("1bit accel");
+                    let t = temporal.as_mut().expect("1bit temporal");
+                    let cam = render_temporal_frame(&spec, a, frame, threads, t);
+                    t.advance(cam);
+                }
                 have_frame = true;
                 need_render = false;
             }
@@ -713,7 +842,13 @@ fn run_live_or_watch(
                 None
             };
 
-            presenter.present_with_hud(&temporal.prev_bits, hud_str.as_deref())?;
+            if is_color {
+                let cs = color_scratch.as_ref().expect("color scratch");
+                presenter.present_color_with_hud(&cs.frame, hud_str.as_deref())?;
+            } else {
+                let t = temporal.as_ref().expect("1bit temporal");
+                presenter.present_with_hud(&t.prev_bits, hud_str.as_deref())?;
+            }
             need_present = false;
 
             if !paused {
@@ -1017,25 +1152,44 @@ fn run(cmd: Command) -> Result<()> {
                 );
             } else {
                 let spec = load_scene_file(&input)?;
-                let accel = SceneAccel::compile(&spec);
                 let workers = resolve_thread_count(threads);
                 let fc = spec.frame_count();
-                let mut temporal = TemporalState::new(spec.render.width, spec.render.height);
                 let looping = loop_flag || spec.render.looping;
-                let mut gif = GifWriter::create(
-                    &out,
-                    spec.render.width,
-                    spec.render.height,
-                    spec.render.fps,
-                    scale,
-                    looping,
-                )?;
-                for frame in 0..fc {
-                    let cam = render_temporal_frame(&spec, &accel, frame, workers, &mut temporal);
-                    gif.write_frame(&temporal.curr_bits, spec.render.width, spec.render.height)?;
-                    temporal.advance(cam);
+
+                if spec.render.pipeline == PipelineKind::Color {
+                    let mut scratch =
+                        ColorRenderScratch::new(spec.render.width, spec.render.height);
+                    let mut gif = GifColorWriter::create(
+                        &out,
+                        spec.render.width,
+                        spec.render.height,
+                        spec.render.fps,
+                        scale,
+                        looping,
+                    )?;
+                    for frame in 0..fc {
+                        render_color_frame(&spec, frame, workers, &mut scratch);
+                        gif.write_color_frame(&scratch.frame)?;
+                    }
+                    gif.finish()?;
+                } else {
+                    let accel = SceneAccel::compile(&spec);
+                    let mut temporal = TemporalState::new(spec.render.width, spec.render.height);
+                    let mut gif = GifWriter::create(
+                        &out,
+                        spec.render.width,
+                        spec.render.height,
+                        spec.render.fps,
+                        scale,
+                        looping,
+                    )?;
+                    for frame in 0..fc {
+                        let cam = render_temporal_frame(&spec, &accel, frame, workers, &mut temporal);
+                        gif.write_frame(&temporal.curr_bits, spec.render.width, spec.render.height)?;
+                        temporal.advance(cam);
+                    }
+                    gif.finish()?;
                 }
-                gif.finish()?;
                 let size = fs::metadata(&out)?.len();
                 println!(
                     "exported {} -> {} ({}x{}, {} frames, {} bytes in {:.2} ms)",
@@ -1131,9 +1285,61 @@ fn run(cmd: Command) -> Result<()> {
             println!("decoded_sha: {}", report.decoded_sha256);
             Ok(())
         }
-        Command::Ingest { input, out, config } => {
-            let to_stdout = out.as_os_str() == "-";
+        Command::Ingest {
+            input,
+            out,
+            mode,
+            sync,
+            scale,
+            config,
+        } => {
             let t0 = Instant::now();
+            if let Some(live_mode) = mode {
+                if input.as_os_str() == "-" {
+                    ingest_to_live_color(None, Some(io::stdin()), live_mode, sync, &config)?;
+                } else {
+                    ingest_to_live_color(
+                        Some(&input),
+                        None::<io::Empty>,
+                        live_mode,
+                        sync,
+                        &config,
+                    )?;
+                }
+                return Ok(());
+            }
+
+            let out = out.expect("validated either out or mode");
+            let is_gif_out = out
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+
+            if is_gif_out {
+                let (ow, oh, frames, bytes) = if input.as_os_str() == "-" {
+                    ingest_to_color_gif(None, Some(io::stdin()), &out, scale, &config)?
+                } else {
+                    ingest_to_color_gif(Some(&input), None::<io::Empty>, &out, scale, &config)?
+                };
+                println!(
+                    "ingested {} -> {} ({}x{}, {} frames @ {} fps, {} bytes in {:.2} ms)",
+                    if input.as_os_str() == "-" {
+                        "stdin".to_string()
+                    } else {
+                        input.display().to_string()
+                    },
+                    out.display(),
+                    ow,
+                    oh,
+                    frames,
+                    config.fps,
+                    bytes,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                return Ok(());
+            }
+
+            let to_stdout = out.as_os_str() == "-";
             let stats = if input.as_os_str() == "-" {
                 ingest_stream_to_path_or_stdout(io::stdin(), &out, to_stdout, &config)?
             } else {
@@ -1167,10 +1373,68 @@ fn run(cmd: Command) -> Result<()> {
         }
         Command::Bench { scene } => {
             let spec = load_scene_file(&scene)?;
-            let accel = SceneAccel::compile(&spec);
             let threads = resolve_thread_count(None);
             let frame_count = spec.frame_count();
             let sample_frames = frame_count.min(60);
+
+            if spec.render.pipeline == PipelineKind::Color {
+                let mut scratch = ColorRenderScratch::new(spec.render.width, spec.render.height);
+                let mut presenter =
+                    Presenter::new(spec.render.width, spec.render.height, PresentMode::AsciiRgb);
+                let mut ascii_bytes_total = 0u64;
+
+                let live_t0 = Instant::now();
+                for frame in 0..sample_frames {
+                    render_color_frame(&spec, frame, threads, &mut scratch);
+                    ascii_bytes_total += presenter.encode_color_frame(&scratch.frame).len() as u64;
+                }
+                let live_us =
+                    (live_t0.elapsed().as_secs_f64() * 1_000_000.0) / (sample_frames as f64);
+                let avg_ascii_bytes = (ascii_bytes_total as f64) / (sample_frames.max(1) as f64);
+
+                let mut h1 = Sha256::new();
+                let t1_start = Instant::now();
+                for frame in 0..frame_count {
+                    render_color_frame(&spec, frame, 1, &mut scratch);
+                    h1.update(scratch.frame.sha256_srgb_hex().as_bytes());
+                }
+                let t1_ms = t1_start.elapsed().as_secs_f64() * 1000.0;
+
+                let mut h4 = Sha256::new();
+                let t4_start = Instant::now();
+                for frame in 0..frame_count {
+                    render_color_frame(&spec, frame, 4, &mut scratch);
+                    h4.update(scratch.frame.sha256_srgb_hex().as_bytes());
+                }
+                let t4_ms = t4_start.elapsed().as_secs_f64() * 1000.0;
+
+                let sha1 = h1.finalize_hex();
+                let sha4 = h4.finalize_hex();
+                if sha1 != sha4 {
+                    return Err(Error::Validation(format!(
+                        "color determinism check failed: -t 1 ({sha1}) != -t 4 ({sha4})"
+                    )));
+                }
+
+                println!("scene:       {}", scene.display());
+                println!("pipeline:    color ({:?})", spec.scene_preset);
+                println!(
+                    "geometry:    {}x{} @ {} fps ({} frames)",
+                    spec.render.width, spec.render.height, spec.render.fps, frame_count
+                );
+                println!(
+                    "live_frame:  {:.1} us/frame ({:.1} fps)",
+                    live_us,
+                    1_000_000.0 / live_us
+                );
+                println!("ascii_rgb:   {:.0} bytes/frame avg", avg_ascii_bytes);
+                println!("render_t1:   {:.2} ms", t1_ms);
+                println!("render_t4:   {:.2} ms", t4_ms);
+                println!("sha256_det:  MATCH ({sha4})");
+                return Ok(());
+            }
+
+            let accel = SceneAccel::compile(&spec);
             let total_bits_per_frame = (spec.render.width as u64) * (spec.render.height as u64);
             let mut temporal = TemporalState::new(spec.render.width, spec.render.height);
             let mut changed_bits = 0u64;
@@ -1305,7 +1569,7 @@ mod tests {
         assert!(matches!(
             cmd,
             Command::Live {
-                mode: PresentMode::Braille,
+                mode: Some(PresentMode::Braille),
                 ..
             }
         ));
@@ -1315,7 +1579,7 @@ mod tests {
         assert!(matches!(
             watch,
             Command::Watch {
-                mode: PresentMode::Half,
+                mode: Some(PresentMode::Half),
                 ..
             }
         ));
@@ -1381,10 +1645,34 @@ mod tests {
         assert!(matches!(
             live_sixel,
             Command::Live {
-                mode: PresentMode::Sixel,
+                mode: Some(PresentMode::Sixel),
                 sync: SyncMode::On,
                 overrides: CliOverrides {
                     reproject: Some(true),
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let live_ascii = parse_args(args(&[
+            "live",
+            "scenes/forest.bscene",
+            "--mode",
+            "ascii-rgb",
+            "--width",
+            "160",
+            "--height",
+            "90",
+        ]))
+        .expect("parse live ascii-rgb");
+        assert!(matches!(
+            live_ascii,
+            Command::Live {
+                mode: Some(PresentMode::AsciiRgb),
+                overrides: CliOverrides {
+                    width: Some(160),
+                    height: Some(90),
                     ..
                 },
                 ..
@@ -1461,16 +1749,74 @@ mod tests {
             ingest,
             Command::Ingest {
                 ref input,
-                ref out,
+                out: Some(ref out),
                 config: IngestConfig {
                     fps: 24,
                     width: Some(128),
                     height: Some(36),
                     raw_gray: true,
                     codec: CodecVersion::V1,
+                    filter: IngestFilter::None,
                     ..
-                }
+                },
+                ..
             } if input == Path::new("-") && out == Path::new("-")
+        ));
+
+        let painterly_live = parse_args(args(&[
+            "ingest",
+            "-",
+            "--filter",
+            "painterly",
+            "--mode",
+            "ascii-rgb",
+            "--fps",
+            "24",
+        ]))
+        .expect("parse ingest painterly live");
+        assert!(matches!(
+            painterly_live,
+            Command::Ingest {
+                out: None,
+                mode: Some(PresentMode::AsciiRgb),
+                config: IngestConfig {
+                    filter: IngestFilter::Painterly,
+                    fps: 24,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let painterly_gif = parse_args(args(&[
+            "ingest",
+            "frames_dir",
+            "-o",
+            "out.gif",
+            "--filter",
+            "painterly",
+            "--width",
+            "160",
+            "--height",
+            "90",
+            "--scale",
+            "2",
+        ]))
+        .expect("parse ingest painterly gif");
+        assert!(matches!(
+            painterly_gif,
+            Command::Ingest {
+                out: Some(ref p),
+                mode: None,
+                scale: 2,
+                config: IngestConfig {
+                    width: Some(160),
+                    height: Some(90),
+                    filter: IngestFilter::Painterly,
+                    ..
+                },
+                ..
+            } if p == Path::new("out.gif")
         ));
     }
 
@@ -1481,6 +1827,8 @@ mod tests {
         assert!(parse_args(args(&["inspect", "a.bscene", "--frame", "0"])).is_err());
         assert!(parse_args(args(&["play", "a.bvid", "--mode", "bad"])).is_err());
         assert!(parse_args(args(&["ingest", "-", "-o", "out.bvid", "--raw-gray"])).is_err());
+        assert!(parse_args(args(&["ingest", "-"])).is_err());
+        assert!(parse_args(args(&["ingest", "-", "-o", "out.gif", "--mode", "ascii-rgb"])).is_err());
         assert!(parse_args(args(&["inspect-bvid"])).is_err());
     }
 

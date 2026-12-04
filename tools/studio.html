@@ -185,14 +185,16 @@
 <body>
 <header>
   <div>
-    <h1>bitframe Studio<span class="sub">Offline 1-Bit SDF Scene &amp; Camera Path Editor</span></h1>
+    <h1>bitframe Studio<span class="sub">Offline 1-Bit &amp; Truecolor Procedural Scene Studio</span></h1>
   </div>
   <div class="toolbar">
     <select id="presetSelect" title="Load canonical preset">
-      <option value="forest">Preset: forest_walk_30s</option>
-      <option value="rain">Preset: loop_rain_4s</option>
-      <option value="tunnel">Preset: loop_tunnel_4s</option>
-      <option value="monolith">Preset: monolith_orbit_10s</option>
+      <option value="lakeside">Preset: v0.5 lakeside_seasons_24s (color)</option>
+      <option value="waterfall">Preset: v0.5 weather_waterfall_20s (color)</option>
+      <option value="forest">Preset: v0.1 forest_walk_30s (1bit)</option>
+      <option value="rain">Preset: v0.1 loop_rain_4s (1bit)</option>
+      <option value="tunnel">Preset: v0.1 loop_tunnel_4s (1bit)</option>
+      <option value="monolith">Preset: v0.1 monolith_orbit_10s (1bit)</option>
     </select>
     <button id="loadPresetBtn">Load Preset</button>
     <input type="file" id="wasmFile" accept=".wasm" style="display:none">
@@ -214,9 +216,15 @@
     <div>
       <div class="section-title">Render</div>
       <div class="grid2">
-        <label>Width (×64, ≤2048)<input type="number" id="r_width" step="64" min="64" max="2048"></label>
-        <label>Height (≤2048)<input type="number" id="r_height" min="1" max="2048"></label>
+        <label>Pipeline
+          <select id="r_pipeline" class="full">
+            <option value="1bit">1bit (SDF)</option>
+            <option value="color">color (24-bit)</option>
+          </select>
+        </label>
         <label>FPS<input type="number" id="r_fps" min="1" max="240"></label>
+        <label>Width <span id="wHint">(×64)</span><input type="number" id="r_width" step="2" min="16" max="2048"></label>
+        <label>Height<input type="number" id="r_height" step="2" min="1" max="2048"></label>
         <label>Duration (s)<input type="number" id="r_duration" step="0.5" min="0.5"></label>
         <label>Dither
           <select id="r_dither" class="full"><option value="blue">blue</option><option value="bayer">bayer</option></select>
@@ -227,6 +235,39 @@
         <label class="check-row"><input type="checkbox" id="r_reproject" checked> 3D Reproject</label>
       </div>
     </div>
+
+    <div id="colorSection" style="display:none;flex-direction:column;gap:8px;">
+      <div class="section-title">Color Atmosphere</div>
+      <div class="grid2">
+        <label>Scene Preset
+          <select id="s_preset" class="full">
+            <option value="lakeside_seasons">lakeside_seasons</option>
+            <option value="weather_waterfall">weather_waterfall</option>
+          </select>
+        </label>
+        <label>Palette
+          <select id="a_palette" class="full">
+            <option value="auto">auto</option>
+            <option value="warm_autumn">warm_autumn</option>
+            <option value="winter_frost">winter_frost</option>
+            <option value="summer_dusk">summer_dusk</option>
+            <option value="moonlit_storm">moonlit_storm</option>
+          </select>
+        </label>
+        <label class="check-row"><input type="checkbox" id="a_cycle" checked> Season Cycle</label>
+        <label>Seed<input type="number" id="a_seed" min="0" step="1"></label>
+        <label>Water Level<input type="number" id="a_water" step="0.02" min="0.2" max="0.9"></label>
+        <label>Wind<input type="number" id="a_wind" step="0.05" min="0" max="3"></label>
+        <label>Rain<input type="number" id="a_rain" step="0.05" min="0" max="2"></label>
+        <label>Snow<input type="number" id="a_snow" step="0.05" min="0" max="2"></label>
+        <label>Fireflies<input type="number" id="a_fireflies" step="1" min="0" max="256"></label>
+        <label>Bloom Thresh<input type="number" id="a_bthresh" step="0.02" min="0.1" max="2"></label>
+        <label>Bloom Glow<input type="number" id="a_bglow" step="0.05" min="0" max="3"></label>
+        <label>Haze<input type="number" id="a_haze" step="0.02" min="0" max="1"></label>
+      </div>
+    </div>
+
+    <div id="sdfSections" style="display:flex;flex-direction:column;gap:12px;">
 
     <div>
       <div class="section-title">Camera</div>
@@ -299,12 +340,13 @@
       </div>
       <div id="primList" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
+    </div>
   </div>
 
-  <!-- Center Column: WASM 1-Bit Engine & Camera Path Preview -->
+  <!-- Center Column: WASM Engine & Camera Path Preview -->
   <div class="card">
     <div class="section-title">
-      <span>1-Bit Pixel Viewport (WASM Core)</span>
+      <span id="viewportTitle">1-Bit Pixel Viewport (WASM Core)</span>
       <span class="meta-pill" id="wasmStatus">JS Preview Fallback</span>
     </div>
     <canvas id="wasmCanvas" class="pixel-canvas" width="256" height="72"></canvas>
@@ -338,10 +380,46 @@
 
 <script>
 (() => {
+  const DEFAULT_ATMOS = {
+    palette: "auto",
+    season_cycle: true,
+    seed: 2026,
+    water_level: 0.62,
+    wind: 0.65,
+    rain: 0.0,
+    snow: 0.45,
+    fireflies: 20,
+    bloom_threshold: 0.68,
+    bloom_strength: 0.85,
+    haze_strength: 0.22
+  };
+
   const PRESETS = {
+    lakeside: {
+      name: "lakeside_seasons_24s.bscene",
+      scene_preset: "lakeside_seasons",
+      render: { pipeline: "color", width: 160, height: 90, fps: 30, duration: 24.0, loop: true, dither: "blue", hysteresis: 0.05, reproject: true, max_steps: 96 },
+      atmosphere: { palette: "auto", season_cycle: true, seed: 2026, water_level: 0.62, wind: 0.70, rain: 0.0, snow: 0.75, fireflies: 22, bloom_threshold: 0.66, bloom_strength: 0.90, haze_strength: 0.22 },
+      camera: { path: "static", pos: [0, 1.5, 4], target: [0, 1.5, 0], speed: 1.0, bob: 0.0, sway: 0.0, fov: 58, radius: 5.0 },
+      light: { dir: [0.45, 0.78, -0.42], fog_density: 0.04, fog_bias: 0.2, ambient: 0.2, contrast: 1.15 },
+      biome: { kind: "none", seed: 1337, density: 0.5, wind: 0.5, cell_size: 4.5, corridor_width: 2.5 },
+      primitives: []
+    },
+    waterfall: {
+      name: "weather_waterfall_20s.bscene",
+      scene_preset: "weather_waterfall",
+      render: { pipeline: "color", width: 160, height: 90, fps: 30, duration: 20.0, loop: true, dither: "blue", hysteresis: 0.05, reproject: true, max_steps: 96 },
+      atmosphere: { palette: "moonlit_storm", season_cycle: false, seed: 4049, water_level: 0.64, wind: 0.55, rain: 0.80, snow: 0.0, fireflies: 26, bloom_threshold: 0.62, bloom_strength: 0.95, haze_strength: 0.24 },
+      camera: { path: "static", pos: [0, 1.5, 4], target: [0, 1.5, 0], speed: 1.0, bob: 0.0, sway: 0.0, fov: 58, radius: 5.0 },
+      light: { dir: [0.32, 0.82, -0.48], fog_density: 0.04, fog_bias: 0.2, ambient: 0.2, contrast: 1.15 },
+      biome: { kind: "none", seed: 4049, density: 0.5, wind: 0.5, cell_size: 4.5, corridor_width: 2.5 },
+      primitives: []
+    },
     forest: {
       name: "forest_walk_30s.bscene",
-      render: { width: 128, height: 36, fps: 30, duration: 30.0, loop: false, dither: "blue", hysteresis: 0.08, max_steps: 96 },
+      scene_preset: "lakeside_seasons",
+      render: { pipeline: "1bit", width: 128, height: 36, fps: 30, duration: 30.0, loop: false, dither: "blue", hysteresis: 0.08, max_steps: 96 },
+      atmosphere: { ...DEFAULT_ATMOS },
       camera: { path: "walk", pos: [0, 1.65, 0], target: [0, 1.45, -4.8], speed: 1.85, bob: 0.08, sway: 0.35, fov: 58, radius: 6.0 },
       light: { dir: [0.45, 0.78, -0.42], fog_density: 0.048, fog_bias: 0.78, ambient: 0.18, contrast: 1.18 },
       biome: { kind: "forest", seed: 1337, density: 0.85, wind: 0.65, cell_size: 4.5, corridor_width: 2.5 },
@@ -349,7 +427,9 @@
     },
     rain: {
       name: "loop_rain_4s.bscene",
-      render: { width: 128, height: 36, fps: 30, duration: 4.0, loop: true, dither: "blue", hysteresis: 0.05, max_steps: 64 },
+      scene_preset: "lakeside_seasons",
+      render: { pipeline: "1bit", width: 128, height: 36, fps: 30, duration: 4.0, loop: true, dither: "blue", hysteresis: 0.05, max_steps: 64 },
+      atmosphere: { ...DEFAULT_ATMOS },
       camera: { path: "static", pos: [0, 1.55, 6.4], target: [0, 1.4, 0], speed: 1.0, bob: 0.0, sway: 0.0, fov: 56, radius: 6.4 },
       light: { dir: [0.32, 0.82, -0.48], fog_density: 0.055, fog_bias: 0.14, ambient: 0.22, contrast: 1.25 },
       biome: { kind: "rain", seed: 4049, density: 0.82, wind: 0.45, cell_size: 2.6, corridor_width: 2.0 },
@@ -363,7 +443,9 @@
     },
     tunnel: {
       name: "loop_tunnel_4s.bscene",
-      render: { width: 128, height: 36, fps: 30, duration: 4.0, loop: true, dither: "blue", hysteresis: 0.07, max_steps: 96 },
+      scene_preset: "lakeside_seasons",
+      render: { pipeline: "1bit", width: 128, height: 36, fps: 30, duration: 4.0, loop: true, dither: "blue", hysteresis: 0.07, max_steps: 96 },
+      atmosphere: { ...DEFAULT_ATMOS },
       camera: { path: "tunnel", pos: [0, 1.35, 0], target: [0, 1.3, -6.0], speed: 3.0, bob: 0.04, sway: 0.22, fov: 64, radius: 4.0 },
       light: { dir: [0.18, 0.94, -0.28], fog_density: 0.052, fog_bias: 0.14, ambient: 0.20, contrast: 1.22 },
       biome: { kind: "tunnel", seed: 77, density: 0.90, wind: 0.0, cell_size: 4.0, corridor_width: 2.5 },
@@ -371,7 +453,9 @@
     },
     monolith: {
       name: "monolith_orbit_10s.bscene",
-      render: { width: 128, height: 36, fps: 30, duration: 10.0, loop: true, dither: "blue", hysteresis: 0.06, max_steps: 96 },
+      scene_preset: "lakeside_seasons",
+      render: { pipeline: "1bit", width: 128, height: 36, fps: 30, duration: 10.0, loop: true, dither: "blue", hysteresis: 0.06, max_steps: 96 },
+      atmosphere: { ...DEFAULT_ATMOS },
       camera: { path: "orbit", pos: [0, 2.45, 7.2], target: [0, 1.45, 0], speed: 1.0, bob: 0.18, sway: 0.0, fov: 54, radius: 7.2 },
       light: { dir: [0.52, 0.76, -0.38], fog_density: 0.028, fog_bias: 0.18, ambient: 0.20, contrast: 1.20 },
       biome: { kind: "monolith", seed: 9001, density: 0.55, wind: 0.15, cell_size: 7.0, corridor_width: 2.5 },
@@ -385,7 +469,7 @@
     }
   };
 
-  let state = JSON.parse(JSON.stringify(PRESETS.forest));
+  let state = JSON.parse(JSON.stringify(PRESETS.lakeside));
   let phi = 0;
   let playing = false;
   let lastTick = 0;
@@ -449,8 +533,22 @@
     };
   }
 
+  function togglePipelineSections() {
+    const isColor = (state.render.pipeline || "1bit") === "color";
+    $("colorSection").style.display = isColor ? "flex" : "none";
+    $("sdfSections").style.display = isColor ? "none" : "flex";
+    $("wHint").textContent = isColor ? "(even ≥16)" : "(×64)";
+    $("r_width").step = isColor ? "2" : "64";
+    $("r_width").min = isColor ? "16" : "64";
+    $("viewportTitle").textContent = isColor
+      ? "Truecolor Pixel Viewport (WASM Core)"
+      : "1-Bit Pixel Viewport (WASM Core)";
+  }
+
   function syncInputsFromState() {
     const r = state.render, c = state.camera, l = state.light, b = state.biome;
+    const a = state.atmosphere || DEFAULT_ATMOS;
+    $("r_pipeline").value = r.pipeline || "1bit";
     $("r_width").value = r.width;
     $("r_height").value = r.height;
     $("r_fps").value = r.fps;
@@ -460,6 +558,19 @@
     $("r_hyst").value = r.hysteresis;
     $("r_steps").value = r.max_steps;
     $("r_reproject").checked = r.reproject !== false;
+
+    $("s_preset").value = state.scene_preset || "lakeside_seasons";
+    $("a_palette").value = a.palette || "auto";
+    $("a_cycle").checked = a.season_cycle !== false;
+    $("a_seed").value = a.seed;
+    $("a_water").value = a.water_level;
+    $("a_wind").value = a.wind;
+    $("a_rain").value = a.rain;
+    $("a_snow").value = a.snow;
+    $("a_fireflies").value = a.fireflies;
+    $("a_bthresh").value = a.bloom_threshold;
+    $("a_bglow").value = a.bloom_strength;
+    $("a_haze").value = a.haze_strength;
 
     $("c_path").value = c.path;
     $("c_fov").value = c.fov;
@@ -483,6 +594,7 @@
     $("b_cell").value = b.cell_size;
     $("b_corr").value = b.corridor_width;
 
+    togglePipelineSections();
     renderPrimList();
     updateAll();
   }
@@ -492,6 +604,7 @@
       const v = parseFloat($(id).value);
       return Number.isFinite(v) ? v : def;
     };
+    state.render.pipeline = $("r_pipeline").value;
     state.render.width = Math.round(num("r_width", 128));
     state.render.height = Math.round(num("r_height", 36));
     state.render.fps = Math.round(num("r_fps", 30));
@@ -501,6 +614,20 @@
     state.render.hysteresis = num("r_hyst", 0.08);
     state.render.max_steps = Math.round(num("r_steps", 96));
     state.render.reproject = $("r_reproject").checked;
+
+    state.scene_preset = $("s_preset").value;
+    if (!state.atmosphere) state.atmosphere = { ...DEFAULT_ATMOS };
+    state.atmosphere.palette = $("a_palette").value;
+    state.atmosphere.season_cycle = $("a_cycle").checked;
+    state.atmosphere.seed = Math.round(num("a_seed", 2026));
+    state.atmosphere.water_level = num("a_water", 0.62);
+    state.atmosphere.wind = num("a_wind", 0.65);
+    state.atmosphere.rain = num("a_rain", 0);
+    state.atmosphere.snow = num("a_snow", 0);
+    state.atmosphere.fireflies = Math.max(0, Math.round(num("a_fireflies", 20)));
+    state.atmosphere.bloom_threshold = num("a_bthresh", 0.68);
+    state.atmosphere.bloom_strength = num("a_bglow", 0.85);
+    state.atmosphere.haze_strength = num("a_haze", 0.22);
 
     state.camera.path = $("c_path").value;
     state.camera.fov = num("c_fov", 58);
@@ -523,6 +650,7 @@
     state.biome.wind = num("b_wind", 0.5);
     state.biome.cell_size = num("b_cell", 4.5);
     state.biome.corridor_width = num("b_corr", 2.5);
+    togglePipelineSections();
   }
 
   function renderPrimList() {
@@ -581,13 +709,19 @@
 
   function validateState() {
     const r = state.render;
+    const isColor = (r.pipeline || "1bit") === "color";
     const errs = [];
-    if (r.width < 64 || r.width > 2048 || r.width % 64 !== 0) errs.push("Width must be multiple of 64 in [64..2048].");
-    if (r.height < 1 || r.height > 2048) errs.push("Height must be in [1..2048].");
+    if (isColor) {
+      if (r.width < 16 || r.width > 2048 || r.width % 2 !== 0) errs.push("Color width must be even in [16..2048].");
+      if (r.height < 16 || r.height > 2048 || r.height % 2 !== 0) errs.push("Color height must be even in [16..2048].");
+    } else {
+      if (r.width < 64 || r.width > 2048 || r.width % 64 !== 0) errs.push("Width must be multiple of 64 in [64..2048].");
+      if (r.height < 1 || r.height > 2048) errs.push("Height must be in [1..2048].");
+    }
     if (r.width * r.height > 2000000) errs.push("Width × Height exceeds 2,000,000 pixel ceiling.");
     const frames = Math.round(r.duration * r.fps);
     if (frames < 1 || frames > 18000) errs.push("Frames (duration × fps) must be in [1..18000].");
-    if (r.max_steps < 1 || r.max_steps > 160) errs.push("max_steps must be in [1..160].");
+    if (!isColor && (r.max_steps < 1 || r.max_steps > 160)) errs.push("max_steps must be in [1..160].");
     const box = $("validationWarn");
     if (errs.length) {
       box.textContent = errs.join(" ");
@@ -595,13 +729,35 @@
     } else {
       box.style.display = "none";
     }
-    $("statsPill").textContent = `${r.width}×${r.height} · ${frames}f @ ${r.fps}fps`;
+    $("statsPill").textContent = `${isColor ? "color" : "1bit"} · ${r.width}×${r.height} · ${frames}f @ ${r.fps}fps`;
   }
 
   function buildBsceneText() {
     const r = state.render, c = state.camera, l = state.light, b = state.biome;
+    const a = state.atmosphere || DEFAULT_ATMOS;
+    const isColor = (r.pipeline || "1bit") === "color";
     const f = (n) => Number(n).toFixed(3).replace(/\.?0+$/, (m) => m.startsWith(".") ? "" : m);
-    let out = `# Generated by bitframe studio.html\n\nrender {\n`;
+    let out = `# Generated by bitframe studio.html\n\n`;
+    if (isColor) {
+      out += `pipeline color\nscene_preset ${state.scene_preset || "lakeside_seasons"}\n\n`;
+      out += `render {\n    width ${r.width}\n    height ${r.height}\n    fps ${r.fps}\n    duration ${f(r.duration)}\n    loop ${r.loop}\n}\n\n`;
+      out += `atmosphere {\n`;
+      out += `    palette ${a.palette || "auto"}\n`;
+      out += `    season_cycle ${a.season_cycle !== false}\n`;
+      out += `    seed ${Math.round(a.seed)}\n`;
+      out += `    water_level ${f(a.water_level)}\n`;
+      out += `    wind ${f(a.wind)}\n`;
+      out += `    rain ${f(a.rain)}\n`;
+      out += `    snow ${f(a.snow)}\n`;
+      out += `    fireflies ${Math.round(a.fireflies)}\n`;
+      out += `    bloom_threshold ${f(a.bloom_threshold)}\n`;
+      out += `    bloom_strength ${f(a.bloom_strength)}\n`;
+      out += `    haze_strength ${f(a.haze_strength)}\n`;
+      out += `}\n`;
+      return out;
+    }
+
+    out += `render {\n`;
     out += `    width ${r.width}\n    height ${r.height}\n    fps ${r.fps}\n`;
     out += `    duration ${f(r.duration)}\n    loop ${r.loop}\n    dither ${r.dither}\n`;
     out += `    hysteresis ${f(r.hysteresis)}\n    reproject ${r.reproject !== false}\n    max_steps ${r.max_steps}\n}\n\n`;
@@ -705,7 +861,8 @@
 
     const fc = Math.max(1, wasmExports.bf_frame_count());
     const frameIdx = Math.min(fc - 1, Math.floor(phi * fc));
-    const ok = wasmExports.bf_render_frame(frameIdx);
+    const renderFn = wasmExports.bf_render_rgba_frame || wasmExports.bf_render_frame;
+    const ok = renderFn(frameIdx);
     if (ok !== 1) return;
     const w = wasmExports.bf_width();
     const h = wasmExports.bf_height();
@@ -893,7 +1050,11 @@
   function updateAll() {
     validateState();
     $("sourceOut").value = buildBsceneText();
-    $("cliSample").textContent = `./target/release/bitframe live scenes/v0.1/${state.name || "scene.bscene"} --mode bin`;
+    const isColor = (state.render.pipeline || "1bit") === "color";
+    const dir = isColor ? "v0.5" : "v0.1";
+    const mode = isColor ? "ascii-rgb" : "bin";
+    $("cliSample").textContent = `./target/release/bitframe live scenes/${dir}/${state.name || "scene.bscene"} --mode ${mode}`;
+    $("cmdHint").textContent = `bitframe live ... --mode ${mode}`;
     syncWasmScene();
     drawPreviews();
   }
@@ -982,6 +1143,10 @@
     const next = JSON.parse(JSON.stringify(PRESETS.monolith));
     next.name = name || "imported.bscene";
     next.primitives = [];
+    const topPipeline = clean.match(/\bpipeline\s+(1bit|color)\b/);
+    if (topPipeline) next.render.pipeline = topPipeline[1];
+    const topPreset = clean.match(/\bscene_preset\s+(lakeside_seasons|weather_waterfall)\b/);
+    if (topPreset) next.scene_preset = topPreset[1];
     let m;
     while ((m = blockRe.exec(clean)) !== null) {
       const kind = m[1], body = m[2].trim().split(/\s+/);
@@ -1000,6 +1165,7 @@
         }
       }
       if (kind === "render") {
+        if (kv.pipeline) next.render.pipeline = kv.pipeline;
         if (kv.width) next.render.width = Number(kv.width);
         if (kv.height) next.render.height = Number(kv.height);
         if (kv.fps) next.render.fps = Number(kv.fps);
@@ -1009,6 +1175,19 @@
         if (kv.dither) next.render.dither = kv.dither;
         if (kv.hysteresis) next.render.hysteresis = Number(kv.hysteresis);
         if (kv.max_steps) next.render.max_steps = Number(kv.max_steps);
+      } else if (kind === "atmosphere") {
+        next.atmosphere = { ...DEFAULT_ATMOS };
+        if (kv.palette) next.atmosphere.palette = kv.palette;
+        if (kv.season_cycle !== undefined) next.atmosphere.season_cycle = kv.season_cycle === "true";
+        if (kv.seed) next.atmosphere.seed = Number(kv.seed);
+        if (kv.water_level) next.atmosphere.water_level = Number(kv.water_level);
+        if (kv.wind) next.atmosphere.wind = Number(kv.wind);
+        if (kv.rain) next.atmosphere.rain = Number(kv.rain);
+        if (kv.snow) next.atmosphere.snow = Number(kv.snow);
+        if (kv.fireflies !== undefined) next.atmosphere.fireflies = Number(kv.fireflies);
+        if (kv.bloom_threshold) next.atmosphere.bloom_threshold = Number(kv.bloom_threshold);
+        if (kv.bloom_strength) next.atmosphere.bloom_strength = Number(kv.bloom_strength);
+        if (kv.haze_strength) next.atmosphere.haze_strength = Number(kv.haze_strength);
       } else if (kind === "camera") {
         Object.assign(next.camera, {
           path: kv.path || next.camera.path,

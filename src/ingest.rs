@@ -7,13 +7,36 @@ use crate::codec::{
     BvidHeader, BvidStats, BvidWriter, BVID_HEADER_SIZE, BVID_VERSION, BVID_VERSION_V2,
     DEFAULT_KEYFRAME_INTERVAL,
 };
+use crate::color::{ColorFrame, MaterialTag};
 use crate::dsl::{
     validate_output_path, DitherKind, MAX_FPS, MAX_FRAMES, MAX_HEIGHT, MAX_PIXELS, MAX_WIDTH,
     MIN_HEIGHT, MIN_WIDTH,
 };
+use crate::gif::GifColorWriter;
+use crate::post::box_blur_separable;
+use crate::present::{detect_sync_support, FramePacer, Presenter, TerminalGuard};
 use crate::quantize::quantize_luma_into;
 use crate::render::TILE_W;
-use crate::{CodecVersion, Error, Result};
+use crate::{CodecVersion, Error, PresentMode, Result, SyncMode};
+
+/// Optional temporal/spatial filter applied during `bitframe ingest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestFilter {
+    None,
+    Painterly,
+}
+
+impl IngestFilter {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "none" => Ok(Self::None),
+            "painterly" => Ok(Self::Painterly),
+            _ => Err(Error::Cli(format!(
+                "unknown filter '{s}' (expected none|painterly)"
+            ))),
+        }
+    }
+}
 
 /// Configuration for `bitframe ingest`.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +47,7 @@ pub struct IngestConfig {
     pub frames: Option<u32>,
     pub dither: DitherKind,
     pub codec: CodecVersion,
+    pub filter: IngestFilter,
     pub hysteresis: f32,
     pub contrast: f32,
     pub raw_gray: bool,
@@ -39,6 +63,7 @@ impl Default for IngestConfig {
             frames: None,
             dither: DitherKind::Blue,
             codec: CodecVersion::V2,
+            filter: IngestFilter::None,
             hysteresis: 0.05,
             contrast: 1.0,
             raw_gray: false,
@@ -49,6 +74,12 @@ impl Default for IngestConfig {
 
 impl IngestConfig {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_mode(false)
+    }
+
+    /// Validates ingest parameters; when `color_target` is true, allows even widths `>= 16`
+    /// without requiring `% 64 == 0` alignment.
+    pub fn validate_with_mode(&self, color_target: bool) -> Result<()> {
         if self.fps == 0 || self.fps > MAX_FPS {
             return Err(Error::Cli(format!("fps must be in 1..={MAX_FPS}")));
         }
@@ -68,6 +99,24 @@ impl IngestConfig {
                 "--raw-gray requires both --width W and --height H".into(),
             ));
         }
+        if color_target {
+            if let (Some(w), Some(h)) = (self.width, self.height) {
+                validate_color_dims(w, h)?;
+            } else if let Some(w) = self.width {
+                if !(16..=MAX_WIDTH).contains(&w) || !w.is_multiple_of(2) {
+                    return Err(Error::Cli(format!(
+                        "color width {w} must be an even integer in 16..={MAX_WIDTH}"
+                    )));
+                }
+            } else if let Some(h) = self.height {
+                if !(16..=MAX_HEIGHT).contains(&h) || !h.is_multiple_of(2) {
+                    return Err(Error::Cli(format!(
+                        "color height {h} must be an even integer in 16..={MAX_HEIGHT}"
+                    )));
+                }
+            }
+            return Ok(());
+        }
         if let (Some(w), Some(h)) = (self.width, self.height) {
             validate_frame_dims(w, h)?;
         } else if let Some(w) = self.width {
@@ -85,6 +134,26 @@ impl IngestConfig {
         }
         Ok(())
     }
+}
+
+fn validate_color_dims(width: u32, height: u32) -> Result<()> {
+    if !(16..=MAX_WIDTH).contains(&width) || !width.is_multiple_of(2) {
+        return Err(Error::Codec(format!(
+            "color frame width {width} must be even and in 16..={MAX_WIDTH}"
+        )));
+    }
+    if !(16..=MAX_HEIGHT).contains(&height) || !height.is_multiple_of(2) {
+        return Err(Error::Codec(format!(
+            "color frame height {height} must be even and in 16..={MAX_HEIGHT}"
+        )));
+    }
+    if (width as u64) * (height as u64) > MAX_PIXELS {
+        return Err(Error::Codec(format!(
+            "frame pixels {}x{} exceed MAX_PIXELS ({MAX_PIXELS})",
+            width, height
+        )));
+    }
+    Ok(())
 }
 
 fn validate_frame_dims(width: u32, height: u32) -> Result<()> {
@@ -175,6 +244,13 @@ struct NetpbmHeader {
 }
 
 fn read_netpbm_header<R: Read>(r: &mut R) -> Result<Option<NetpbmHeader>> {
+    read_netpbm_header_with_mode(r, false)
+}
+
+fn read_netpbm_header_with_mode<R: Read>(
+    r: &mut R,
+    allow_color_dims: bool,
+) -> Result<Option<NetpbmHeader>> {
     let Some(magic) = read_netpbm_token(r)? else {
         return Ok(None);
     };
@@ -204,7 +280,11 @@ fn read_netpbm_header<R: Read>(r: &mut R) -> Result<Option<NetpbmHeader>> {
         .parse::<u32>()
         .map_err(|_| Error::Codec(format!("invalid Netpbm maxval '{mv_tok}'")))?;
 
-    validate_frame_dims(width, height)?;
+    if allow_color_dims {
+        validate_color_dims(width, height)?;
+    } else {
+        validate_frame_dims(width, height)?;
+    }
     if maxval == 0 || maxval > 65535 {
         return Err(Error::Codec(format!("invalid Netpbm maxval {maxval}")));
     }
@@ -249,6 +329,202 @@ fn read_netpbm_pixels_into<R: Read>(
         luma_out,
     );
     Ok(())
+}
+
+#[inline]
+fn srgb_unit_to_linear(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_unit_to_srgb(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Reusable temporal trail accumulator + separable box-blur state for `ingest --filter painterly`.
+struct ColorIngestState {
+    curr_rgb: Vec<[f32; 3]>,
+    trail_rgb: Vec<[f32; 3]>,
+    blur_tmp: Vec<[f32; 3]>,
+    has_prev: bool,
+    frame: ColorFrame,
+}
+
+impl ColorIngestState {
+    fn new(width: u32, height: u32) -> Self {
+        let px = (width as usize) * (height as usize);
+        Self {
+            curr_rgb: vec![[0.0; 3]; px],
+            trail_rgb: vec![[0.0; 3]; px],
+            blur_tmp: vec![[0.0; 3]; px],
+            has_prev: false,
+            frame: ColorFrame::new(width, height),
+        }
+    }
+
+    fn process_raw_frame(
+        &mut self,
+        kind: NetpbmKind,
+        sample_bytes: usize,
+        inv_max: f32,
+        contrast: f32,
+        filter: IngestFilter,
+        raw: &[u8],
+    ) {
+        let w = self.frame.w;
+        let h = self.frame.h;
+        match (kind, sample_bytes) {
+            (NetpbmKind::P5Gray, 1) => {
+                for (dst, &b) in self.curr_rgb.iter_mut().zip(raw.iter()) {
+                    let s = (((b as f32) * inv_max - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                    let lin = srgb_unit_to_linear(s);
+                    *dst = [lin, lin, lin];
+                }
+            }
+            (NetpbmKind::P5Gray, 2) => {
+                for (dst, &[hi, lo]) in self.curr_rgb.iter_mut().zip(raw.as_chunks::<2>().0) {
+                    let v = u16::from_be_bytes([hi, lo]) as f32 * inv_max;
+                    let s = ((v - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                    let lin = srgb_unit_to_linear(s);
+                    *dst = [lin, lin, lin];
+                }
+            }
+            (NetpbmKind::P6Rgb, 1) => {
+                for (dst, &[r, g, b]) in self.curr_rgb.iter_mut().zip(raw.as_chunks::<3>().0) {
+                    let sr = (((r as f32) * inv_max - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                    let sg = (((g as f32) * inv_max - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                    let sb = (((b as f32) * inv_max - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                    *dst = [
+                        srgb_unit_to_linear(sr),
+                        srgb_unit_to_linear(sg),
+                        srgb_unit_to_linear(sb),
+                    ];
+                }
+            }
+            (NetpbmKind::P6Rgb, 2) => {
+                for (dst, px) in self.curr_rgb.iter_mut().zip(raw.as_chunks::<6>().0) {
+                    let sr = ((u16::from_be_bytes([px[0], px[1]]) as f32 * inv_max - 0.5)
+                        * contrast
+                        + 0.5)
+                        .clamp(0.0, 1.0);
+                    let sg = ((u16::from_be_bytes([px[2], px[3]]) as f32 * inv_max - 0.5)
+                        * contrast
+                        + 0.5)
+                        .clamp(0.0, 1.0);
+                    let sb = ((u16::from_be_bytes([px[4], px[5]]) as f32 * inv_max - 0.5)
+                        * contrast
+                        + 0.5)
+                        .clamp(0.0, 1.0);
+                    *dst = [
+                        srgb_unit_to_linear(sr),
+                        srgb_unit_to_linear(sg),
+                        srgb_unit_to_linear(sb),
+                    ];
+                }
+            }
+            _ => unreachable!("sample_bytes is always 1 or 2"),
+        }
+
+        match filter {
+            IngestFilter::None => {
+                self.frame.rgb.copy_from_slice(&self.curr_rgb);
+            }
+            IngestFilter::Painterly => {
+                if !self.has_prev {
+                    self.trail_rgb.copy_from_slice(&self.curr_rgb);
+                    self.has_prev = true;
+                } else {
+                    for (acc, &cur) in self.trail_rgb.iter_mut().zip(self.curr_rgb.iter()) {
+                        acc[0] = cur[0] * 0.35 + acc[0] * 0.65;
+                        acc[1] = cur[1] * 0.35 + acc[1] * 0.65;
+                        acc[2] = cur[2] * 0.35 + acc[2] * 0.65;
+                    }
+                }
+                box_blur_separable(
+                    &self.trail_rgb,
+                    w as usize,
+                    h as usize,
+                    1,
+                    &mut self.blur_tmp,
+                    &mut self.frame.rgb,
+                );
+            }
+        }
+
+        for (tag, &rgb) in self.frame.tags.iter_mut().zip(self.frame.rgb.iter()) {
+            let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            *tag = if luma > 0.85 {
+                MaterialTag::Firefly as u8
+            } else {
+                MaterialTag::Solid as u8
+            };
+        }
+    }
+
+    fn write_luma_into(&self, luma_out: &mut Vec<f32>) {
+        luma_out.resize(self.frame.rgb.len(), 0.0);
+        for (dst, &rgb) in luma_out.iter_mut().zip(self.frame.rgb.iter()) {
+            let sr = linear_unit_to_srgb(rgb[0]);
+            let sg = linear_unit_to_srgb(rgb[1]);
+            let sb = linear_unit_to_srgb(rgb[2]);
+            *dst = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb).clamp(0.0, 1.0);
+        }
+    }
+}
+
+fn read_raw_netpbm_frame_bytes<R: Read>(
+    r: &mut R,
+    hdr: &NetpbmHeader,
+    scratch_bytes: &mut Vec<u8>,
+) -> Result<(usize, f32)> {
+    let pixels = (hdr.width as usize) * (hdr.height as usize);
+    let channels = match hdr.kind {
+        NetpbmKind::P5Gray => 1usize,
+        NetpbmKind::P6Rgb => 3usize,
+    };
+    let sample_bytes = if hdr.maxval > 255 { 2usize } else { 1usize };
+    let byte_len = pixels
+        .checked_mul(channels)
+        .and_then(|v| v.checked_mul(sample_bytes))
+        .ok_or_else(|| Error::Codec("Netpbm payload byte count overflow".into()))?;
+    scratch_bytes.resize(byte_len, 0);
+    r.read_exact(scratch_bytes)?;
+    Ok((sample_bytes, 1.0 / (hdr.maxval as f32)))
+}
+
+fn process_netpbm_with_filter<R: Read>(
+    r: &mut R,
+    hdr: &NetpbmHeader,
+    cfg: &IngestConfig,
+    color_state: &mut ColorIngestState,
+    scratch: &mut Vec<u8>,
+    luma_out: &mut Vec<f32>,
+) -> Result<()> {
+    if cfg.filter == IngestFilter::Painterly {
+        let (sample_bytes, inv_max) = read_raw_netpbm_frame_bytes(r, hdr, scratch)?;
+        color_state.process_raw_frame(
+            hdr.kind,
+            sample_bytes,
+            inv_max,
+            cfg.contrast,
+            cfg.filter,
+            scratch,
+        );
+        color_state.write_luma_into(luma_out);
+        Ok(())
+    } else {
+        read_netpbm_pixels_into(r, hdr, cfg.contrast, scratch, luma_out)
+    }
 }
 
 fn fill_luma_from_samples(
@@ -386,12 +662,14 @@ fn check_cfg_dims(cfg: &IngestConfig, width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_dir_frames<W: Write>(
     mut writer: BvidWriter<W>,
     paths: &[PathBuf],
     width: u32,
     height: u32,
     cfg: &IngestConfig,
+    color_state: &mut ColorIngestState,
     scratch: &mut Vec<u8>,
     luma: &mut Vec<f32>,
 ) -> Result<BvidStats> {
@@ -418,7 +696,7 @@ fn stream_dir_frames<W: Write>(
                 height
             )));
         }
-        read_netpbm_pixels_into(&mut r, &hdr, cfg.contrast, scratch, luma)?;
+        process_netpbm_with_filter(&mut r, &hdr, cfg, color_state, scratch, luma)?;
         quantize_luma_into(
             width,
             height,
@@ -463,20 +741,39 @@ pub fn ingest_dir_to_path_or_stdout(
     let h0 = read_netpbm_header(&mut f0)?
         .ok_or_else(|| Error::Codec(format!("empty Netpbm file {}", paths[0].display())))?;
     check_cfg_dims(cfg, h0.width, h0.height)?;
-    read_netpbm_pixels_into(&mut f0, &h0, cfg.contrast, &mut scratch, &mut luma)?;
-
     let width = h0.width;
     let height = h0.height;
+    let mut color_state = ColorIngestState::new(width, height);
+    process_netpbm_with_filter(&mut f0, &h0, cfg, &mut color_state, &mut scratch, &mut luma)?;
+
     let header = make_ingest_header(width, height, frame_count, cfg)?;
 
     if to_stdout {
         let stdout = io::stdout();
         let lock = stdout.lock();
         let writer = BvidWriter::new(lock, header)?;
-        stream_dir_frames(writer, &paths, width, height, cfg, &mut scratch, &mut luma)
+        stream_dir_frames(
+            writer,
+            &paths,
+            width,
+            height,
+            cfg,
+            &mut color_state,
+            &mut scratch,
+            &mut luma,
+        )
     } else {
         let writer = BvidWriter::create(out_path, header)?;
-        stream_dir_frames(writer, &paths, width, height, cfg, &mut scratch, &mut luma)
+        stream_dir_frames(
+            writer,
+            &paths,
+            width,
+            height,
+            cfg,
+            &mut color_state,
+            &mut scratch,
+            &mut luma,
+        )
     }
 }
 
@@ -500,22 +797,43 @@ pub fn ingest_stream_to_path_or_stdout<R: Read>(
     let mut luma = Vec::new();
 
     // Determine initial geometry + first frame.
-    let (width, height) = if cfg.raw_gray {
+    let (width, height, mut color_state) = if cfg.raw_gray {
         let w = cfg.width.expect("validated");
         let h = cfg.height.expect("validated");
         scratch.resize((w as usize) * (h as usize), 0);
         if !read_exact_or_eof(&mut input, &mut scratch)? {
             return Err(Error::Codec("empty stdin --raw-gray stream".into()));
         }
-        luma.resize(scratch.len(), 0.0);
-        fill_luma_from_samples(NetpbmKind::P5Gray, 1, 1.0 / 255.0, cfg.contrast, &scratch, &mut luma);
-        (w, h)
+        let mut st = ColorIngestState::new(w, h);
+        if cfg.filter == IngestFilter::Painterly {
+            st.process_raw_frame(
+                NetpbmKind::P5Gray,
+                1,
+                1.0 / 255.0,
+                cfg.contrast,
+                cfg.filter,
+                &scratch,
+            );
+            st.write_luma_into(&mut luma);
+        } else {
+            luma.resize(scratch.len(), 0.0);
+            fill_luma_from_samples(
+                NetpbmKind::P5Gray,
+                1,
+                1.0 / 255.0,
+                cfg.contrast,
+                &scratch,
+                &mut luma,
+            );
+        }
+        (w, h, st)
     } else {
-        let hdr = read_netpbm_header(&mut input)?
+        let hdr = read_netpbm_header_with_mode(&mut input, true)?
             .ok_or_else(|| Error::Codec("empty Netpbm stdin stream".into()))?;
         check_cfg_dims(cfg, hdr.width, hdr.height)?;
-        read_netpbm_pixels_into(&mut input, &hdr, cfg.contrast, &mut scratch, &mut luma)?;
-        (hdr.width, hdr.height)
+        let mut st = ColorIngestState::new(hdr.width, hdr.height);
+        process_netpbm_with_filter(&mut input, &hdr, cfg, &mut st, &mut scratch, &mut luma)?;
+        (hdr.width, hdr.height, st)
     };
 
     // Temp path used only when piping stdin -> stdout without knowing --frames upfront.
@@ -551,14 +869,26 @@ pub fn ingest_stream_to_path_or_stdout<R: Read>(
                 if !read_exact_or_eof(&mut input, &mut scratch)? {
                     break;
                 }
-                fill_luma_from_samples(
-                    NetpbmKind::P5Gray,
-                    1,
-                    1.0 / 255.0,
-                    cfg.contrast,
-                    &scratch,
-                    &mut luma,
-                );
+                if cfg.filter == IngestFilter::Painterly {
+                    color_state.process_raw_frame(
+                        NetpbmKind::P5Gray,
+                        1,
+                        1.0 / 255.0,
+                        cfg.contrast,
+                        cfg.filter,
+                        &scratch,
+                    );
+                    color_state.write_luma_into(&mut luma);
+                } else {
+                    fill_luma_from_samples(
+                        NetpbmKind::P5Gray,
+                        1,
+                        1.0 / 255.0,
+                        cfg.contrast,
+                        &scratch,
+                        &mut luma,
+                    );
+                }
             } else {
                 let Some(hdr) = read_netpbm_header(&mut input)? else {
                     break;
@@ -569,7 +899,7 @@ pub fn ingest_stream_to_path_or_stdout<R: Read>(
                         count, hdr.width, hdr.height, width, height
                     )));
                 }
-                read_netpbm_pixels_into(&mut input, &hdr, cfg.contrast, &mut scratch, &mut luma)?;
+                process_netpbm_with_filter(&mut input, &hdr, cfg, &mut color_state, &mut scratch, &mut luma)?;
             }
 
             if count >= MAX_FRAMES {
@@ -646,6 +976,289 @@ pub fn ingest_stream_to_path_or_stdout<R: Read>(
     }
 
     Ok(stats)
+}
+
+trait ColorFrameSink {
+    fn start(&mut self, w: u32, h: u32) -> Result<()>;
+    fn push(&mut self, frame: &ColorFrame) -> Result<bool>;
+}
+
+struct GifColorSink<'a> {
+    out_gif: &'a Path,
+    fps: u32,
+    scale: u32,
+    looping: bool,
+    writer: Option<GifColorWriter<BufWriter<File>>>,
+}
+
+impl ColorFrameSink for GifColorSink<'_> {
+    fn start(&mut self, w: u32, h: u32) -> Result<()> {
+        self.writer = Some(GifColorWriter::create(
+            self.out_gif,
+            w,
+            h,
+            self.fps,
+            self.scale,
+            self.looping,
+        )?);
+        Ok(())
+    }
+
+    fn push(&mut self, frame: &ColorFrame) -> Result<bool> {
+        if let Some(ref mut w) = self.writer {
+            w.write_color_frame(frame)?;
+        }
+        Ok(true)
+    }
+}
+
+struct LiveColorSink {
+    mode: PresentMode,
+    sync: SyncMode,
+    pacer: FramePacer,
+    guard: Option<TerminalGuard>,
+    presenter: Option<Presenter>,
+}
+
+impl ColorFrameSink for LiveColorSink {
+    fn start(&mut self, w: u32, h: u32) -> Result<()> {
+        self.guard = Some(TerminalGuard::enter()?);
+        self.presenter = Some(Presenter::new_with_sync(
+            w,
+            h,
+            self.mode,
+            detect_sync_support(self.sync),
+        ));
+        Ok(())
+    }
+
+    fn push(&mut self, frame: &ColorFrame) -> Result<bool> {
+        if let Some(ref mut p) = self.presenter {
+            p.present_color(frame)?;
+            self.pacer.pace();
+        }
+        Ok(true)
+    }
+}
+
+/// Streams RGB/grayscale Netpbm frames (from a directory or stdin) through an optional
+/// `IngestFilter::Painterly` trail+blur pass into `sink` cleanly without duplicating decode logic.
+fn stream_color_ingest<R: Read, S: ColorFrameSink>(
+    input_dir: Option<&Path>,
+    stdin_reader: Option<R>,
+    allow_dir_loop: bool,
+    cfg: &IngestConfig,
+    sink: &mut S,
+) -> Result<(u32, u32, u32)> {
+    cfg.validate_with_mode(true)?;
+    let mut scratch = Vec::new();
+
+    if let Some(dir) = input_dir {
+        if cfg.raw_gray {
+            return Err(Error::Cli(
+                "--raw-gray is only valid when reading raw bytes from stdin '-'".into(),
+            ));
+        }
+        let paths = collect_sorted_frame_files(dir)?;
+        let mut f0 = BufReader::new(File::open(&paths[0])?);
+        let h0 = read_netpbm_header_with_mode(&mut f0, true)?
+            .ok_or_else(|| Error::Codec(format!("empty Netpbm file {}", paths[0].display())))?;
+        check_cfg_dims(cfg, h0.width, h0.height)?;
+        validate_color_dims(h0.width, h0.height)?;
+        let (w, h) = (h0.width, h0.height);
+        let (sb0, inv0) = read_raw_netpbm_frame_bytes(&mut f0, &h0, &mut scratch)?;
+        let mut state = ColorIngestState::new(w, h);
+        state.process_raw_frame(h0.kind, sb0, inv0, cfg.contrast, cfg.filter, &scratch);
+
+        sink.start(w, h)?;
+        let mut count = 0u32;
+        if !sink.push(&state.frame)? {
+            return Ok((w, h, 1));
+        }
+        count += 1;
+
+        'outer: loop {
+            for (i, path) in paths.iter().enumerate() {
+                if count == 1 && i == 0 {
+                    continue;
+                }
+                if let Some(limit) = cfg.frames {
+                    if count >= limit {
+                        break 'outer;
+                    }
+                }
+                if count >= MAX_FRAMES {
+                    return Err(Error::Codec(format!(
+                        "stream frame count exceeds MAX_FRAMES ({MAX_FRAMES})"
+                    )));
+                }
+                let mut r = BufReader::new(File::open(path)?);
+                let hdr = read_netpbm_header_with_mode(&mut r, true)?
+                    .ok_or_else(|| Error::Codec(format!("empty Netpbm file {}", path.display())))?;
+                if hdr.width != w || hdr.height != h {
+                    return Err(Error::Codec(format!(
+                        "frame {} ({}) dimensions {}x{} mismatch expected {}x{}",
+                        i,
+                        path.display(),
+                        hdr.width,
+                        hdr.height,
+                        w,
+                        h
+                    )));
+                }
+                let (sb, inv) = read_raw_netpbm_frame_bytes(&mut r, &hdr, &mut scratch)?;
+                state.process_raw_frame(hdr.kind, sb, inv, cfg.contrast, cfg.filter, &scratch);
+                if !sink.push(&state.frame)? {
+                    count += 1;
+                    break 'outer;
+                }
+                count += 1;
+            }
+            if !(allow_dir_loop && cfg.looping) {
+                break;
+            }
+        }
+        return Ok((w, h, count));
+    }
+
+    let reader = stdin_reader
+        .ok_or_else(|| Error::Cli("expected directory path or stdin reader for ingest".into()))?;
+    let mut input = BufReader::new(reader);
+
+    let (w, h, mut state) = if cfg.raw_gray {
+        let w = cfg.width.expect("validated");
+        let h = cfg.height.expect("validated");
+        validate_color_dims(w, h)?;
+        scratch.resize((w as usize) * (h as usize), 0);
+        if !read_exact_or_eof(&mut input, &mut scratch)? {
+            return Err(Error::Codec("empty stdin --raw-gray stream".into()));
+        }
+        let mut st = ColorIngestState::new(w, h);
+        st.process_raw_frame(
+            NetpbmKind::P5Gray,
+            1,
+            1.0 / 255.0,
+            cfg.contrast,
+            cfg.filter,
+            &scratch,
+        );
+        (w, h, st)
+    } else {
+        let hdr = read_netpbm_header_with_mode(&mut input, true)?
+            .ok_or_else(|| Error::Codec("empty Netpbm stdin stream".into()))?;
+        check_cfg_dims(cfg, hdr.width, hdr.height)?;
+        validate_color_dims(hdr.width, hdr.height)?;
+        let (sb0, inv0) = read_raw_netpbm_frame_bytes(&mut input, &hdr, &mut scratch)?;
+        let mut st = ColorIngestState::new(hdr.width, hdr.height);
+        st.process_raw_frame(hdr.kind, sb0, inv0, cfg.contrast, cfg.filter, &scratch);
+        (hdr.width, hdr.height, st)
+    };
+
+    sink.start(w, h)?;
+    let mut count = 1u32;
+    if !sink.push(&state.frame)? {
+        return Ok((w, h, count));
+    }
+
+    loop {
+        if let Some(limit) = cfg.frames {
+            if count >= limit {
+                break;
+            }
+        }
+        if cfg.raw_gray {
+            if !read_exact_or_eof(&mut input, &mut scratch)? {
+                break;
+            }
+            if count >= MAX_FRAMES {
+                return Err(Error::Codec(format!(
+                    "stream frame count exceeds MAX_FRAMES ({MAX_FRAMES})"
+                )));
+            }
+            state.process_raw_frame(
+                NetpbmKind::P5Gray,
+                1,
+                1.0 / 255.0,
+                cfg.contrast,
+                cfg.filter,
+                &scratch,
+            );
+        } else {
+            let Some(hdr) = read_netpbm_header_with_mode(&mut input, true)? else {
+                break;
+            };
+            if hdr.width != w || hdr.height != h {
+                return Err(Error::Codec(format!(
+                    "stream frame {} dimensions {}x{} mismatch expected {}x{}",
+                    count, hdr.width, hdr.height, w, h
+                )));
+            }
+            if count >= MAX_FRAMES {
+                return Err(Error::Codec(format!(
+                    "stream frame count exceeds MAX_FRAMES ({MAX_FRAMES})"
+                )));
+            }
+            let (sb, inv) = read_raw_netpbm_frame_bytes(&mut input, &hdr, &mut scratch)?;
+            state.process_raw_frame(hdr.kind, sb, inv, cfg.contrast, cfg.filter, &scratch);
+        }
+        let cont = sink.push(&state.frame)?;
+        count += 1;
+        if !cont {
+            break;
+        }
+    }
+
+    if let Some(expected) = cfg.frames {
+        if count != expected {
+            return Err(Error::Codec(format!(
+                "expected --frames {expected} from stdin, received {count}"
+            )));
+        }
+    }
+
+    Ok((w, h, count))
+}
+
+/// Streams a directory or stdin Netpbm source directly into a 256-color GIF89a file.
+pub fn ingest_to_color_gif<R: Read>(
+    input_dir: Option<&Path>,
+    stdin_reader: Option<R>,
+    out_gif: &Path,
+    scale: u32,
+    cfg: &IngestConfig,
+) -> Result<(u32, u32, u32, u64)> {
+    validate_output_path(out_gif)?;
+    let mut sink = GifColorSink {
+        out_gif,
+        fps: cfg.fps,
+        scale,
+        looping: cfg.looping,
+        writer: None,
+    };
+    let (w, h, frames) = stream_color_ingest(input_dir, stdin_reader, false, cfg, &mut sink)?;
+    if let Some(w) = sink.writer.take() {
+        w.finish()?;
+    }
+    let bytes = fs::metadata(out_gif)?.len();
+    Ok((w * scale, h * scale, frames, bytes))
+}
+
+/// Streams a directory or stdin Netpbm source live to the terminal in truecolor mode (`ascii-rgb`/`half`/`kitty`).
+pub fn ingest_to_live_color<R: Read>(
+    input_dir: Option<&Path>,
+    stdin_reader: Option<R>,
+    mode: PresentMode,
+    sync: SyncMode,
+    cfg: &IngestConfig,
+) -> Result<(u32, u32, u32)> {
+    let mut sink = LiveColorSink {
+        mode,
+        sync,
+        pacer: FramePacer::new(cfg.fps),
+        guard: None,
+        presenter: None,
+    };
+    stream_color_ingest(input_dir, stdin_reader, true, cfg, &mut sink)
 }
 
 #[cfg(test)]
@@ -743,5 +1356,86 @@ mod tests {
         let res = ingest_stream_to_path_or_stdout(io::Cursor::new(bytes), &out_bvid, false, &cfg);
         assert!(res.is_err());
         let _ = fs::remove_file(&out_bvid);
+    }
+
+    #[test]
+    fn painterly_temporal_trail_blends_35_65_and_softens() {
+        let w = 16u32;
+        let h = 16u32;
+        let mut state = ColorIngestState::new(w, h);
+        // Frame 0: uniform bright white (255,255,255 -> linear 1.0)
+        let f0 = vec![255u8; (w * h * 3) as usize];
+        state.process_raw_frame(
+            NetpbmKind::P6Rgb,
+            1,
+            1.0 / 255.0,
+            1.0,
+            IngestFilter::Painterly,
+            &f0,
+        );
+        let c0 = state.frame.get_rgb(8, 8);
+        assert!((c0.r - 1.0).abs() < 1e-3);
+
+        // Frame 1: uniform pure black (0,0,0 -> linear 0.0); EMA should produce 0.65 exactly!
+        let f1 = vec![0u8; (w * h * 3) as usize];
+        state.process_raw_frame(
+            NetpbmKind::P6Rgb,
+            1,
+            1.0 / 255.0,
+            1.0,
+            IngestFilter::Painterly,
+            &f1,
+        );
+        let c1 = state.frame.get_rgb(8, 8);
+        assert!((c1.r - 0.65).abs() < 1e-3, "expected 0.65 trail, got {}", c1.r);
+        assert!((c1.g - 0.65).abs() < 1e-3);
+        assert!((c1.b - 0.65).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ingest_directory_to_color_gif_with_painterly_filter() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bitframe_ingest_gif_{stamp}"));
+        let in_dir = dir.join("frames");
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let w = 160u32;
+        let h = 90u32;
+        for f in 0..3u8 {
+            let path = in_dir.join(format!("frame_{f:04}.ppm"));
+            let mut data = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x * 2 + (f as u32) * 35) % 256) as u8;
+                    let g = ((y * 3 + 40) % 256) as u8;
+                    let b = (((x + y) + (f as u32) * 20) % 256) as u8;
+                    data.extend_from_slice(&[r, g, b]);
+                }
+            }
+            fs::write(path, data).unwrap();
+        }
+
+        let out_gif = dir.join("painterly.gif");
+        let cfg = IngestConfig {
+            fps: 24,
+            filter: IngestFilter::Painterly,
+            looping: true,
+            ..Default::default()
+        };
+        let (ow, oh, frames, bytes) =
+            ingest_to_color_gif(Some(&in_dir), None::<io::Empty>, &out_gif, 1, &cfg).unwrap();
+        assert_eq!(ow, 160);
+        assert_eq!(oh, 90);
+        assert_eq!(frames, 3);
+        assert!(bytes > 800);
+
+        let raw = fs::read(&out_gif).unwrap();
+        assert_eq!(&raw[0..6], b"GIF89a");
+        assert_eq!(raw[raw.len() - 1], 0x3B);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -9,6 +9,8 @@ use std::sync::{mpsc, Arc};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::color::{ColorFrame, MaterialTag, Rgb};
+use crate::math::hash2i;
 use crate::{PresentMode, Result, SyncMode};
 
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
@@ -316,8 +318,21 @@ impl FramePacer {
     }
 }
 
-/// Zero-allocation terminal presenter supporting `bin`, `braille`, `half`, `sixel`, and `kitty`
-/// with multiplexer-aware DEC Mode 2026 brackets and dirty-row XOR diffing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PackedColorCell {
+    ch: u32,
+    fg: [u8; 3],
+    bg: [u8; 3],
+}
+
+#[inline]
+fn quantize_rgb_5bit(c: [u8; 3]) -> [u8; 3] {
+    [c[0] & 0xF8, c[1] & 0xF8, c[2] & 0xF8]
+}
+
+/// Zero-allocation terminal presenter supporting 1-bit modes (`bin`, `braille`, `half`, `sixel`, `kitty`)
+/// and truecolor `ColorFrame` modes (`ascii-rgb`, truecolor `half`, 24-bit `kitty`)
+/// with multiplexer-aware DEC Mode 2026 brackets and dirty-cell/dirty-row diffing.
 pub struct Presenter {
     width: usize,
     height: usize,
@@ -325,10 +340,16 @@ pub struct Presenter {
     mode: PresentMode,
     sync_enabled: bool,
     prev_bits: Vec<u64>,
+    prev_color_cells: Vec<PackedColorCell>,
+    color_cells_scratch: Vec<PackedColorCell>,
+    prev_rgb_bytes: Vec<u8>,
+    bits_scratch: Vec<u64>,
     out_buf: Vec<u8>,
     rgb_scratch: Vec<u8>,
     b64_scratch: Vec<u8>,
     has_prev: bool,
+    has_prev_color: bool,
+    has_prev_rgb: bool,
     clear_next: bool,
     last_hud_len: usize,
 }
@@ -341,14 +362,19 @@ impl Presenter {
     pub fn new_with_sync(width: u32, height: u32, mode: PresentMode, sync_enabled: bool) -> Self {
         let w = width as usize;
         let h = height as usize;
-        let stride_words = w / 64;
+        let stride_words = w.div_ceil(64);
         let frame_words = stride_words * h;
-        let cap = (w * h * 4).max(16_384);
+        let cap = (w * h * 8).max(16_384);
         let (rgb_cap, b64_cap) = if mode == PresentMode::Kitty {
             let rgb = w * h * 3;
             (rgb, rgb.div_ceil(3) * 4)
         } else {
             (0, 0)
+        };
+        let cell_cap = if matches!(mode, PresentMode::AsciiRgb | PresentMode::Half) {
+            w * h
+        } else {
+            0
         };
         Self {
             width: w,
@@ -357,10 +383,16 @@ impl Presenter {
             mode,
             sync_enabled,
             prev_bits: vec![0u64; frame_words],
+            prev_color_cells: vec![PackedColorCell::default(); cell_cap],
+            color_cells_scratch: vec![PackedColorCell::default(); cell_cap],
+            prev_rgb_bytes: vec![0u8; rgb_cap],
+            bits_scratch: Vec::new(),
             out_buf: Vec::with_capacity(cap),
             rgb_scratch: vec![0u8; rgb_cap],
             b64_scratch: Vec::with_capacity(b64_cap),
             has_prev: false,
+            has_prev_color: false,
+            has_prev_rgb: false,
             clear_next: false,
             last_hud_len: 0,
         }
@@ -378,9 +410,14 @@ impl Presenter {
         self.mode = match self.mode {
             PresentMode::Bin => PresentMode::Braille,
             PresentMode::Braille => PresentMode::Half,
-            PresentMode::Half | PresentMode::Sixel | PresentMode::Kitty => PresentMode::Bin,
+            PresentMode::Half
+            | PresentMode::Sixel
+            | PresentMode::Kitty
+            | PresentMode::AsciiRgb => PresentMode::Bin,
         };
         self.has_prev = false;
+        self.has_prev_color = false;
+        self.has_prev_rgb = false;
         self.clear_next = true;
         self.mode
     }
@@ -391,14 +428,23 @@ impl Presenter {
         if w != self.width || h != self.height {
             self.width = w;
             self.height = h;
-            self.stride_words = w / 64;
+            self.stride_words = w.div_ceil(64);
             self.prev_bits.resize(self.stride_words * h, 0);
+            if matches!(self.mode, PresentMode::AsciiRgb | PresentMode::Half) {
+                let n = w * h;
+                self.prev_color_cells.resize(n, PackedColorCell::default());
+                self.color_cells_scratch
+                    .resize(n, PackedColorCell::default());
+            }
             if self.mode == PresentMode::Kitty {
                 let rgb = w * h * 3;
                 self.rgb_scratch.resize(rgb, 0);
+                self.prev_rgb_bytes.resize(rgb, 0);
                 self.b64_scratch.reserve(rgb.div_ceil(3) * 4);
             }
             self.has_prev = false;
+            self.has_prev_color = false;
+            self.has_prev_rgb = false;
             self.clear_next = true;
         }
     }
@@ -445,9 +491,12 @@ impl Presenter {
         }
 
         let term_rows = match self.mode {
-            PresentMode::Bin | PresentMode::Half | PresentMode::Braille => {
+            PresentMode::Bin
+            | PresentMode::Half
+            | PresentMode::Braille
+            | PresentMode::AsciiRgb => {
                 let group_h = match self.mode {
-                    PresentMode::Bin => 1usize,
+                    PresentMode::Bin | PresentMode::AsciiRgb => 1usize,
                     PresentMode::Half => 2usize,
                     PresentMode::Braille => 4usize,
                     _ => unreachable!(),
@@ -463,7 +512,7 @@ impl Presenter {
                     push_usize_ascii(&mut self.out_buf, ty + 1);
                     self.out_buf.extend_from_slice(b";1H");
                     match self.mode {
-                        PresentMode::Bin => self.emit_bin_row(curr, y0),
+                        PresentMode::Bin | PresentMode::AsciiRgb => self.emit_bin_row(curr, y0),
                         PresentMode::Half => self.emit_half_row(curr, y0),
                         PresentMode::Braille => self.emit_braille_row(curr, y0),
                         _ => unreachable!(),
@@ -485,6 +534,183 @@ impl Presenter {
             }
         };
 
+        self.emit_hud_line(term_rows, hud);
+
+        if matches!(self.mode, PresentMode::Bin | PresentMode::AsciiRgb) {
+            self.out_buf.extend_from_slice(b"\x1b[0m");
+        }
+        if self.sync_enabled {
+            self.out_buf.extend_from_slice(SYNC_END);
+        }
+
+        self.prev_bits.copy_from_slice(curr);
+        self.has_prev = true;
+        &self.out_buf
+    }
+
+    /// Encode a truecolor `ColorFrame` in `ascii-rgb`, truecolor `half`, 24-bit `kitty`, or luma fallback,
+    /// using 5-bit RGB escape coalescing and cell-span dirty diffing (zero per-frame heap allocations).
+    pub fn encode_color_frame(&mut self, frame: &ColorFrame) -> &[u8] {
+        self.encode_color_frame_with_hud(frame, None)
+    }
+
+    pub fn encode_color_frame_with_hud(
+        &mut self,
+        frame: &ColorFrame,
+        hud: Option<&str>,
+    ) -> &[u8] {
+        if frame.w as usize != self.width || frame.h as usize != self.height {
+            self.resize(frame.w, frame.h);
+        }
+        let w = self.width;
+        let h = self.height;
+
+        match self.mode {
+            PresentMode::AsciiRgb | PresentMode::Half => {
+                self.out_buf.clear();
+                if self.sync_enabled {
+                    self.out_buf.extend_from_slice(SYNC_BEGIN);
+                }
+                if self.clear_next {
+                    self.out_buf.extend_from_slice(b"\x1b[2J");
+                    self.clear_next = false;
+                    self.has_prev_color = false;
+                }
+
+                let term_rows = if self.mode == PresentMode::AsciiRgb {
+                    let needed = w * h;
+                    self.color_cells_scratch
+                        .resize(needed, PackedColorCell::default());
+                    self.prev_color_cells
+                        .resize(needed, PackedColorCell::default());
+                    for y in 0..h {
+                        let row_off = y * w;
+                        for x in 0..w {
+                            let idx = row_off + x;
+                            let rgb = Rgb::from_arr(frame.rgb[idx]);
+                            let fg = quantize_rgb_5bit(rgb.to_srgb_u8());
+                            let bg =
+                                quantize_rgb_5bit([fg[0] >> 2, fg[1] >> 2, fg[2] >> 2]);
+                            let tag = MaterialTag::from_u8(frame.tags[idx]);
+                            let ch = tag.select_glyph(rgb.luma(), hash2i(x as i32, y as i32, 0x51A7));
+                            self.color_cells_scratch[idx] = PackedColorCell {
+                                ch: ch as u32,
+                                fg,
+                                bg,
+                            };
+                        }
+                    }
+                    self.emit_dirty_color_cells(w, h);
+                    h
+                } else {
+                    let term_rows = h.div_ceil(2);
+                    let needed = w * term_rows;
+                    self.color_cells_scratch
+                        .resize(needed, PackedColorCell::default());
+                    self.prev_color_cells
+                        .resize(needed, PackedColorCell::default());
+                    for ty in 0..term_rows {
+                        let y0 = ty * 2;
+                        let y1 = y0 + 1;
+                        let dst_off = ty * w;
+                        let top_off = y0 * w;
+                        for x in 0..w {
+                            let fg = quantize_rgb_5bit(
+                                Rgb::from_arr(frame.rgb[top_off + x]).to_srgb_u8(),
+                            );
+                            let bg = if y1 < h {
+                                quantize_rgb_5bit(
+                                    Rgb::from_arr(frame.rgb[y1 * w + x]).to_srgb_u8(),
+                                )
+                            } else {
+                                [0, 0, 0]
+                            };
+                            self.color_cells_scratch[dst_off + x] = PackedColorCell {
+                                ch: '▀' as u32,
+                                fg,
+                                bg,
+                            };
+                        }
+                    }
+                    self.emit_dirty_color_cells(w, term_rows);
+                    term_rows
+                };
+
+                self.has_prev_color = true;
+                self.emit_hud_line(term_rows, hud);
+                if self.sync_enabled {
+                    self.out_buf.extend_from_slice(SYNC_END);
+                }
+                &self.out_buf
+            }
+            PresentMode::Kitty => {
+                self.out_buf.clear();
+                if self.sync_enabled {
+                    self.out_buf.extend_from_slice(SYNC_BEGIN);
+                }
+                if self.clear_next {
+                    self.out_buf.extend_from_slice(b"\x1b[2J");
+                    self.clear_next = false;
+                    self.has_prev_rgb = false;
+                }
+
+                let need_rgb = w * h * 3;
+                self.rgb_scratch.resize(need_rgb, 0);
+                self.prev_rgb_bytes.resize(need_rgb, 0);
+                for (i, &px) in frame.rgb.iter().take(w * h).enumerate() {
+                    let s = Rgb::from_arr(px).to_srgb_u8();
+                    let off = i * 3;
+                    self.rgb_scratch[off] = s[0];
+                    self.rgb_scratch[off + 1] = s[1];
+                    self.rgb_scratch[off + 2] = s[2];
+                }
+                if !self.has_prev_rgb || self.rgb_scratch != self.prev_rgb_bytes {
+                    self.emit_kitty_rgb_scratch();
+                    self.prev_rgb_bytes.copy_from_slice(&self.rgb_scratch);
+                    self.has_prev_rgb = true;
+                }
+
+                let term_rows = h.div_ceil(16) + 1;
+                self.emit_hud_line(term_rows, hud);
+                if self.sync_enabled {
+                    self.out_buf.extend_from_slice(SYNC_END);
+                }
+                &self.out_buf
+            }
+            PresentMode::Bin | PresentMode::Braille | PresentMode::Sixel => {
+                let words = self.stride_words * h;
+                self.bits_scratch.resize(words, 0);
+                self.bits_scratch.fill(0);
+                for y in 0..h {
+                    let row_base = y * self.stride_words;
+                    for x in 0..w {
+                        if Rgb::from_arr(frame.rgb[y * w + x]).luma() >= 0.5 {
+                            self.bits_scratch[row_base + (x >> 6)] |= 1u64 << (63 - (x & 63));
+                        }
+                    }
+                }
+                let bits = std::mem::take(&mut self.bits_scratch);
+                let len = self.encode_frame_with_hud(&bits, hud).len();
+                self.bits_scratch = bits;
+                &self.out_buf[..len]
+            }
+        }
+    }
+
+    pub fn present_color(&mut self, frame: &ColorFrame) -> Result<usize> {
+        self.present_color_with_hud(frame, None)
+    }
+
+    pub fn present_color_with_hud(&mut self, frame: &ColorFrame, hud: Option<&str>) -> Result<usize> {
+        let bytes = self.encode_color_frame_with_hud(frame, hud);
+        let len = bytes.len();
+        let mut out = io::stdout().lock();
+        out.write_all(bytes)?;
+        out.flush()?;
+        Ok(len)
+    }
+
+    fn emit_hud_line(&mut self, term_rows: usize, hud: Option<&str>) {
         if let Some(text) = hud {
             self.out_buf.extend_from_slice(b"\x1b[");
             push_usize_ascii(&mut self.out_buf, term_rows + 1);
@@ -498,17 +724,76 @@ impl Presenter {
             self.out_buf.extend_from_slice(b";1H\x1b[2K");
             self.last_hud_len = 0;
         }
+    }
 
-        if self.mode == PresentMode::Bin {
+    fn emit_dirty_color_cells(&mut self, w: usize, rows: usize) {
+        let mut active_fg: Option<[u8; 3]> = None;
+        let mut active_bg: Option<[u8; 3]> = None;
+        let mut emitted_any = false;
+        let mut utf8_buf = [0u8; 4];
+
+        for y in 0..rows {
+            let row_off = y * w;
+            let mut in_span = false;
+            for x in 0..w {
+                let idx = row_off + x;
+                let cell = self.color_cells_scratch[idx];
+                if self.has_prev_color && self.prev_color_cells[idx] == cell {
+                    in_span = false;
+                    continue;
+                }
+                if !in_span {
+                    self.out_buf.extend_from_slice(b"\x1b[");
+                    push_usize_ascii(&mut self.out_buf, y + 1);
+                    self.out_buf.push(b';');
+                    push_usize_ascii(&mut self.out_buf, x + 1);
+                    self.out_buf.push(b'H');
+                    in_span = true;
+                }
+
+                let fg_chg = active_fg != Some(cell.fg);
+                let bg_chg = active_bg != Some(cell.bg);
+                if fg_chg || bg_chg {
+                    self.out_buf.extend_from_slice(b"\x1b[");
+                    if fg_chg {
+                        self.out_buf.extend_from_slice(b"38;2;");
+                        push_u8_ascii(&mut self.out_buf, cell.fg[0]);
+                        self.out_buf.push(b';');
+                        push_u8_ascii(&mut self.out_buf, cell.fg[1]);
+                        self.out_buf.push(b';');
+                        push_u8_ascii(&mut self.out_buf, cell.fg[2]);
+                        active_fg = Some(cell.fg);
+                    }
+                    if fg_chg && bg_chg {
+                        self.out_buf.push(b';');
+                    }
+                    if bg_chg {
+                        self.out_buf.extend_from_slice(b"48;2;");
+                        push_u8_ascii(&mut self.out_buf, cell.bg[0]);
+                        self.out_buf.push(b';');
+                        push_u8_ascii(&mut self.out_buf, cell.bg[1]);
+                        self.out_buf.push(b';');
+                        push_u8_ascii(&mut self.out_buf, cell.bg[2]);
+                        active_bg = Some(cell.bg);
+                    }
+                    self.out_buf.push(b'm');
+                }
+
+                let ch = char::from_u32(cell.ch).unwrap_or(' ');
+                if ch.is_ascii() {
+                    self.out_buf.push(ch as u8);
+                } else {
+                    let s = ch.encode_utf8(&mut utf8_buf);
+                    self.out_buf.extend_from_slice(s.as_bytes());
+                }
+                self.prev_color_cells[idx] = cell;
+                emitted_any = true;
+            }
+        }
+
+        if emitted_any {
             self.out_buf.extend_from_slice(b"\x1b[0m");
         }
-        if self.sync_enabled {
-            self.out_buf.extend_from_slice(SYNC_END);
-        }
-
-        self.prev_bits.copy_from_slice(curr);
-        self.has_prev = true;
-        &self.out_buf
     }
 
     fn emit_sixel_rle(&mut self, ch: u8, count: usize) {
@@ -621,6 +906,10 @@ impl Presenter {
             }
         }
 
+        self.emit_kitty_rgb_scratch();
+    }
+
+    fn emit_kitty_rgb_scratch(&mut self) {
         encode_base64(&self.rgb_scratch, &mut self.b64_scratch);
         self.out_buf.extend_from_slice(b"\x1b[1;1H");
 
@@ -660,6 +949,10 @@ impl Presenter {
         for wx in 0..self.stride_words {
             let word = curr[row_base + wx];
             for bit_i in 0..64 {
+                let x = wx * 64 + bit_i;
+                if x >= self.width {
+                    break;
+                }
                 let bit = ((word >> (63 - bit_i)) & 1) != 0;
                 if active_style != Some(bit) {
                     if bit {
@@ -735,6 +1028,20 @@ impl Presenter {
 
     pub fn reset_diff(&mut self) {
         self.has_prev = false;
+    }
+}
+
+#[inline]
+fn push_u8_ascii(buf: &mut Vec<u8>, v: u8) {
+    if v >= 100 {
+        buf.push(b'0' + (v / 100));
+        buf.push(b'0' + ((v / 10) % 10));
+        buf.push(b'0' + (v % 10));
+    } else if v >= 10 {
+        buf.push(b'0' + (v / 10));
+        buf.push(b'0' + (v % 10));
+    } else {
+        buf.push(b'0' + v);
     }
 }
 
@@ -977,5 +1284,66 @@ mod tests {
             b64_len += payload.len();
         }
         assert_eq!(b64_len, (64 * 36 * 3usize).div_ceil(3) * 4);
+    }
+
+    #[test]
+    fn ascii_rgb_escape_coalescing_and_dirty_span_diffing_work_at_160x90() {
+        let mut frame = ColorFrame::new(160, 90);
+        // Top 60 rows uniform sky -> coalesces to 1 color escape per row!
+        frame.clear(Rgb::new(0.18, 0.35, 0.62), MaterialTag::Sky);
+        // Bottom 30 rows water ripples + 1 firefly highlight
+        for y in 60..90 {
+            for x in 0..160 {
+                frame.set_cell(x, y, Rgb::new(0.08, 0.25, 0.42), MaterialTag::Water);
+            }
+        }
+        frame.set_cell(80, 72, Rgb::new(0.98, 0.86, 0.28), MaterialTag::Firefly);
+
+        let mut p = Presenter::new(160, 90, PresentMode::AsciiRgb);
+        let full_bytes = p.encode_color_frame(&frame).to_vec();
+        assert!(full_bytes.starts_with(SYNC_BEGIN));
+        assert!(full_bytes.ends_with(SYNC_END));
+        let text = String::from_utf8(full_bytes.clone()).unwrap();
+        assert!(text.contains("\x1b[38;2;"));
+        assert!(text.contains(";48;2;"));
+        // 14,400 cells with only 2 horizontal uniform regions per row => far fewer escapes than cell count
+        let escape_count = text.matches("\x1b[38;2;").count();
+        assert!(
+            escape_count < 300,
+            "expected coalesced SGR escapes < 300, got {escape_count}"
+        );
+
+        // Identical frame emits ONLY DEC 2026 sync markers
+        let identical = p.encode_color_frame(&frame);
+        assert_eq!(identical, [SYNC_BEGIN, SYNC_END].concat().as_slice());
+
+        // Move firefly 1 cell -> dirty-span diff cuts output > 95%
+        frame.set_cell(80, 72, Rgb::new(0.08, 0.25, 0.42), MaterialTag::Water);
+        frame.set_cell(81, 72, Rgb::new(0.98, 0.86, 0.28), MaterialTag::Firefly);
+        let delta_len = p.encode_color_frame(&frame).len();
+        assert!(
+            delta_len * 20 < full_bytes.len(),
+            "dirty cell span {delta_len} should be < 5% of full frame {}",
+            full_bytes.len()
+        );
+    }
+
+    #[test]
+    fn color_half_and_kitty_present_color_frames_cleanly() {
+        let mut frame = ColorFrame::new(160, 90);
+        frame.clear(Rgb::new(0.25, 0.50, 0.85), MaterialTag::Grass);
+        frame.set_cell(4, 1, Rgb::new(0.90, 0.20, 0.10), MaterialTag::Foam);
+
+        let mut p_half = Presenter::new_with_sync(160, 90, PresentMode::Half, false);
+        let half_out = String::from_utf8(p_half.encode_color_frame(&frame).to_vec()).unwrap();
+        assert!(half_out.contains('▀'));
+        assert!(half_out.contains("38;2;"));
+        assert!(half_out.contains("48;2;"));
+
+        let mut p_kitty = Presenter::new_with_sync(160, 90, PresentMode::Kitty, false);
+        let kitty_out = String::from_utf8(p_kitty.encode_color_frame(&frame).to_vec()).unwrap();
+        assert!(kitty_out.contains("\x1b_Ga=T,f=24,s=160,v=90,i=1,q=2,m=1;"));
+        let unchanged_kitty = p_kitty.encode_color_frame(&frame);
+        assert!(unchanged_kitty.is_empty());
     }
 }

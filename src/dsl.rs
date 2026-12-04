@@ -82,8 +82,66 @@ pub struct PrimitiveSpec {
     pub albedo: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PipelineKind {
+    #[default]
+    OneBit,
+    Color,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorPreset {
+    #[default]
+    LakesideSeasons,
+    WeatherWaterfall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AtmospherePalette {
+    #[default]
+    Auto,
+    WarmAutumn,
+    WinterFrost,
+    SummerDusk,
+    MoonlitStorm,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtmosphereConfig {
+    pub bloom_threshold: f32,
+    pub bloom_strength: f32,
+    pub haze_strength: f32,
+    pub season_cycle: bool,
+    pub water_level: f32,
+    pub wind: f32,
+    pub rain: f32,
+    pub snow: f32,
+    pub fireflies: u32,
+    pub palette: AtmospherePalette,
+    pub seed: u32,
+}
+
+impl Default for AtmosphereConfig {
+    fn default() -> Self {
+        Self {
+            bloom_threshold: 0.68,
+            bloom_strength: 0.62,
+            haze_strength: 0.14,
+            season_cycle: true,
+            water_level: 0.62,
+            wind: 0.65,
+            rain: 0.70,
+            snow: 0.65,
+            fireflies: 28,
+            palette: AtmospherePalette::Auto,
+            seed: 1337,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderConfig {
+    pub pipeline: PipelineKind,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -99,6 +157,7 @@ pub struct RenderConfig {
 impl Default for RenderConfig {
     fn default() -> Self {
         Self {
+            pipeline: PipelineKind::OneBit,
             width: 128,
             height: 36,
             fps: 30,
@@ -193,6 +252,8 @@ impl Default for BiomeConfig {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SceneSpec {
     pub render: RenderConfig,
+    pub scene_preset: ColorPreset,
+    pub atmosphere: AtmosphereConfig,
     pub camera: CameraConfig,
     pub light: LightConfig,
     pub biome: BiomeConfig,
@@ -235,23 +296,41 @@ impl SceneSpec {
 
     pub fn validate(&self) -> Result<()> {
         let r = &self.render;
-        if r.width < MIN_WIDTH || r.width > MAX_WIDTH {
-            return Err(Error::Validation(format!(
-                "width {} out of allowed range [{}..={}]",
-                r.width, MIN_WIDTH, MAX_WIDTH
-            )));
-        }
-        if !r.width.is_multiple_of(64) {
-            return Err(Error::Validation(format!(
-                "width {} must be a multiple of 64 for SWAR bit-packing",
-                r.width
-            )));
-        }
-        if r.height < MIN_HEIGHT || r.height > MAX_HEIGHT {
-            return Err(Error::Validation(format!(
-                "height {} out of allowed range [{}..={}]",
-                r.height, MIN_HEIGHT, MAX_HEIGHT
-            )));
+        match r.pipeline {
+            PipelineKind::OneBit => {
+                if r.width < MIN_WIDTH || r.width > MAX_WIDTH {
+                    return Err(Error::Validation(format!(
+                        "width {} out of allowed range [{}..={}]",
+                        r.width, MIN_WIDTH, MAX_WIDTH
+                    )));
+                }
+                if !r.width.is_multiple_of(64) {
+                    return Err(Error::Validation(format!(
+                        "width {} must be a multiple of 64 for SWAR bit-packing",
+                        r.width
+                    )));
+                }
+                if r.height < MIN_HEIGHT || r.height > MAX_HEIGHT {
+                    return Err(Error::Validation(format!(
+                        "height {} out of allowed range [{}..={}]",
+                        r.height, MIN_HEIGHT, MAX_HEIGHT
+                    )));
+                }
+            }
+            PipelineKind::Color => {
+                if r.width < 16 || r.width > MAX_WIDTH || !r.width.is_multiple_of(2) {
+                    return Err(Error::Validation(format!(
+                        "color width {} must be even and in [16..={}]",
+                        r.width, MAX_WIDTH
+                    )));
+                }
+                if r.height < 16 || r.height > MAX_HEIGHT || !r.height.is_multiple_of(2) {
+                    return Err(Error::Validation(format!(
+                        "color height {} must be even and in [16..={}]",
+                        r.height, MAX_HEIGHT
+                    )));
+                }
+            }
         }
         let pixels = (r.width as u64) * (r.height as u64);
         if pixels > MAX_PIXELS {
@@ -327,6 +406,26 @@ impl SceneSpec {
             || !b.ground_y.is_finite()
         {
             return Err(Error::Validation("biome configuration invalid".into()));
+        }
+
+        let a = &self.atmosphere;
+        if !a.bloom_threshold.is_finite()
+            || !(0.0..=2.0).contains(&a.bloom_threshold)
+            || !a.bloom_strength.is_finite()
+            || !(0.0..=3.0).contains(&a.bloom_strength)
+            || !a.haze_strength.is_finite()
+            || !(0.0..=0.95).contains(&a.haze_strength)
+            || !a.water_level.is_finite()
+            || !(0.15..=0.90).contains(&a.water_level)
+            || !a.wind.is_finite()
+            || !(0.0..=5.0).contains(&a.wind.abs())
+            || !a.rain.is_finite()
+            || !(0.0..=2.0).contains(&a.rain)
+            || !a.snow.is_finite()
+            || !(0.0..=2.0).contains(&a.snow)
+            || a.fireflies > 2000
+        {
+            return Err(Error::Validation("atmosphere configuration invalid".into()));
         }
 
         if self.primitives.len() > MAX_PRIMITIVES {
@@ -703,6 +802,7 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
     let mut seen_camera = false;
     let mut seen_light = false;
     let mut seen_biome = false;
+    let mut seen_atmosphere = false;
     let mut render_fov_override: Option<f32> = None;
     let mut camera_fov_set = false;
     let mut raw_shots: Vec<RawShot> = Vec::new();
@@ -710,6 +810,14 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
     while let Some(block_tok) = cur.next() {
         let block_name = block_tok.text.as_str();
         let block_line = block_tok.line;
+        if block_name == "pipeline" {
+            spec.render.pipeline = parse_pipeline_token(&mut cur, "pipeline")?;
+            continue;
+        }
+        if block_name == "scene_preset" {
+            spec.scene_preset = parse_preset_token(&mut cur, "scene_preset")?;
+            continue;
+        }
         if block_name == "shot" {
             if raw_shots.len() >= MAX_SHOTS {
                 return Err(Error::Validation(format!(
@@ -734,6 +842,16 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
                 }
                 seen_render = true;
                 parse_render_block(&mut cur, &mut spec.render, &mut render_fov_override)?;
+            }
+            "atmosphere" => {
+                if seen_atmosphere {
+                    return Err(Error::Parse {
+                        line: block_line,
+                        message: "duplicate 'atmosphere' block".into(),
+                    });
+                }
+                seen_atmosphere = true;
+                parse_atmosphere_block(&mut cur, &mut spec.atmosphere, &mut spec.scene_preset)?;
             }
             "camera" => {
                 if seen_camera {
@@ -908,6 +1026,78 @@ fn parse_shot_block(name: &str, block_line: usize, cur: &mut Cursor<'_>) -> Resu
     }
 }
 
+fn parse_pipeline_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<PipelineKind> {
+    let t = cur.next_ident(ctx)?;
+    match t.text.as_str() {
+        "1bit" | "onebit" => Ok(PipelineKind::OneBit),
+        "color" | "rgb" => Ok(PipelineKind::Color),
+        other => Err(Error::Parse {
+            line: t.line,
+            message: format!("unknown pipeline '{other}' (expected 1bit|color)"),
+        }),
+    }
+}
+
+fn parse_preset_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<ColorPreset> {
+    let t = cur.next_ident(ctx)?;
+    match t.text.as_str() {
+        "lakeside_seasons" | "lakeside" => Ok(ColorPreset::LakesideSeasons),
+        "weather_waterfall" | "waterfall" => Ok(ColorPreset::WeatherWaterfall),
+        other => Err(Error::Parse {
+            line: t.line,
+            message: format!(
+                "unknown scene_preset '{other}' (expected lakeside_seasons|weather_waterfall)"
+            ),
+        }),
+    }
+}
+
+fn parse_atmosphere_block(
+    cur: &mut Cursor<'_>,
+    a: &mut AtmosphereConfig,
+    preset_out: &mut ColorPreset,
+) -> Result<()> {
+    loop {
+        let tok = cur.next_ident("atmosphere field or '}'")?;
+        match tok.text.as_str() {
+            "}" => return Ok(()),
+            "preset" | "scene_preset" => *preset_out = parse_preset_token(cur, "atmosphere.preset")?,
+            "bloom_threshold" => a.bloom_threshold = cur.next_f32("atmosphere.bloom_threshold")?,
+            "bloom_strength" => a.bloom_strength = cur.next_f32("atmosphere.bloom_strength")?,
+            "haze_strength" => a.haze_strength = cur.next_f32("atmosphere.haze_strength")?,
+            "season_cycle" => a.season_cycle = cur.next_bool("atmosphere.season_cycle")?,
+            "water_level" => a.water_level = cur.next_f32("atmosphere.water_level")?,
+            "wind" => a.wind = cur.next_f32("atmosphere.wind")?,
+            "rain" => a.rain = cur.next_f32("atmosphere.rain")?,
+            "snow" => a.snow = cur.next_f32("atmosphere.snow")?,
+            "fireflies" => a.fireflies = cur.next_u32("atmosphere.fireflies")?,
+            "seed" => a.seed = cur.next_u32("atmosphere.seed")?,
+            "palette" => {
+                let p = cur.next_ident("atmosphere.palette")?;
+                a.palette = match p.text.as_str() {
+                    "auto" => AtmospherePalette::Auto,
+                    "warm_autumn" | "autumn" => AtmospherePalette::WarmAutumn,
+                    "winter_frost" | "winter" => AtmospherePalette::WinterFrost,
+                    "summer_dusk" | "summer" => AtmospherePalette::SummerDusk,
+                    "moonlit_storm" | "moonlit" | "storm" => AtmospherePalette::MoonlitStorm,
+                    other => {
+                        return Err(Error::Parse {
+                            line: p.line,
+                            message: format!("unknown atmosphere palette '{other}'"),
+                        });
+                    }
+                };
+            }
+            other => {
+                return Err(Error::Parse {
+                    line: tok.line,
+                    message: format!("unknown field '{other}' in atmosphere block"),
+                });
+            }
+        }
+    }
+}
+
 fn parse_render_block(
     cur: &mut Cursor<'_>,
     r: &mut RenderConfig,
@@ -917,6 +1107,7 @@ fn parse_render_block(
         let tok = cur.next_ident("render field or '}'")?;
         match tok.text.as_str() {
             "}" => return Ok(()),
+            "pipeline" => r.pipeline = parse_pipeline_token(cur, "render.pipeline")?,
             "width" => r.width = cur.next_u32("render.width")?,
             "height" => r.height = cur.next_u32("render.height")?,
             "fps" => r.fps = cur.next_u32("render.fps")?,
@@ -1363,9 +1554,43 @@ mod tests {
             "scenes/v0.4/skyline_colonnade_loop_6s.bscene",
             "scenes/v0.4/citadel_short_film_12s.bscene",
             "scenes/v0.4/kinetic_array_orbit_8s.bscene",
+            "scenes/v0.5/lakeside_seasons_24s.bscene",
+            "scenes/v0.5/weather_waterfall_20s.bscene",
         ] {
             let spec = load_scene_file(Path::new(name)).expect(name);
             assert!(spec.frame_count() >= 1);
         }
+    }
+
+    #[test]
+    fn parses_color_pipeline_atmosphere_and_allows_even_160x90() {
+        let src = r#"
+            pipeline color
+            scene_preset weather_waterfall
+            render { width 160 height 90 fps 30 duration 4.0 loop true }
+            atmosphere {
+                bloom_threshold 0.65
+                bloom_strength 0.72
+                haze_strength 0.18
+                water_level 0.60
+                wind 0.8
+                rain 0.9
+                snow 0.0
+                fireflies 36
+                palette moonlit_storm
+            }
+        "#;
+        let spec = parse_scene(src).expect("parse color scene");
+        assert_eq!(spec.render.pipeline, PipelineKind::Color);
+        assert_eq!(spec.scene_preset, ColorPreset::WeatherWaterfall);
+        assert_eq!(spec.render.width, 160);
+        assert_eq!(spec.render.height, 90);
+        assert_eq!(spec.atmosphere.fireflies, 36);
+        assert_eq!(spec.atmosphere.palette, AtmospherePalette::MoonlitStorm);
+
+        // 1bit still rejects width 160 (not multiple of 64)
+        assert!(parse_scene("render { width 160 height 90 }").is_err());
+        // color rejects odd width
+        assert!(parse_scene("pipeline color\nrender { width 161 height 90 }").is_err());
     }
 }

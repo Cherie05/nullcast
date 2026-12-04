@@ -5,10 +5,13 @@ use std::io;
 
 pub mod accel;
 pub mod codec;
+pub mod color;
 pub mod dsl;
 pub mod gif;
 pub mod ingest;
+pub mod layers;
 pub mod math;
+pub mod post;
 pub mod present;
 pub mod quantize;
 pub mod render;
@@ -27,6 +30,8 @@ pub enum PresentMode {
     Sixel,
     /// Native Kitty Graphics Protocol chunked 24-bit RGB APC stream.
     Kitty,
+    /// Semantic 24-bit truecolor ASCII glyphs (` .:-=+*#%@`, foliage/water/firefly tags).
+    AsciiRgb,
 }
 
 impl PresentMode {
@@ -37,8 +42,9 @@ impl PresentMode {
             "half" => Ok(Self::Half),
             "sixel" => Ok(Self::Sixel),
             "kitty" => Ok(Self::Kitty),
+            "ascii-rgb" => Ok(Self::AsciiRgb),
             _ => Err(Error::Cli(format!(
-                "invalid --mode '{s}', expected one of: bin, braille, half, sixel, kitty"
+                "invalid --mode '{s}', expected one of: bin, braille, half, sixel, kitty, ascii-rgb"
             ))),
         }
     }

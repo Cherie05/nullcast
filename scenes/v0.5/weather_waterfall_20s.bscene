@@ -1,0 +1,29 @@
+# Engine v0.5.0 — Moonlit Canyon Waterfall, Swaying Grass & Fireflies (20s seamless loop)
+# Best live preview:
+#   bitframe live scenes/v0.5/weather_waterfall_20s.bscene --mode ascii-rgb
+#   bitframe live scenes/v0.5/weather_waterfall_20s.bscene --mode half
+
+pipeline color
+scene_preset weather_waterfall
+
+render {
+    width 160
+    height 90
+    fps 30
+    duration 20.0
+    loop true
+}
+
+atmosphere {
+    palette moonlit_storm
+    season_cycle false
+    seed 4049
+    water_level 0.64
+    wind 0.55
+    rain 0.80
+    snow 0.0
+    fireflies 26
+    bloom_threshold 0.62
+    bloom_strength 0.95
+    haze_strength 0.24
+}

@@ -4,19 +4,19 @@
 
 ### `live` — Render directly to terminal
 ```bash
-bitframe live <scene.bscene> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
+bitframe live <scene.bscene> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
 ```
 Interactive TTY key controls (`stty` raw/non-echo with RAII restore):
 - `Space`: pause / resume
 - `Left` / `,` and `Right` / `.`: step backward / forward 1 frame
-- `m`: cycle mode (`bin` → `braille` → `half` → `sixel` → `kitty`)
+- `m`: cycle mode (`bin` → `braille` → `half` → `sixel` → `kitty` → `ascii-rgb`)
 - `[` / `]`: playback speed (`0.25x`, `0.50x`, `1.00x`, `2.00x`)
-- `s`: save current frame to `snapshot_f<frame>.pbm`
+- `s`: save current frame to `snapshot_f<frame>.pbm` (`1bit`) or `snapshot_f<frame>.ppm` (`color`)
 - `q` / `Esc`: quit and restore terminal
 
 ### `watch` — Live Hot-Reload Scene Authoring
 ```bash
-bitframe watch <scene.bscene> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
+bitframe watch <scene.bscene> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
 ```
 Polls `.bscene` modification every ~100 ms. Valid edits swap immediately without leaving alternate screen; invalid edits preserve the last working frame and show the parse error in the bottom HUD line.
 
@@ -28,21 +28,21 @@ Pass `-o -` to emit `.bvid` binary packets straight to `stdout` (summary prints 
 
 ### `play` — Stream `.bvid` Playback (File or `stdin`)
 ```bash
-bitframe play <in.bvid|-> [--mode bin|braille|half|sixel|kitty] [--sync auto|on|off] [--loop]
+bitframe play <in.bvid|-> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--loop]
 ```
 Supports all interactive key controls on files including `.bvid` keyframe seek-table stepping, plus sequential non-seekable `stdin` streaming (`play -`). `--sync auto` automatically disables DEC Mode 2026 inside `tmux`, GNU `screen`, and `Zellij`.
 
-### `ingest` — Quantize External Frames / Raw Video to `.bvid`
+### `ingest` — Quantize or Paint External Frames / Raw Video
 ```bash
-bitframe ingest <frames_dir|-> -o <out.bvid|-> [--fps N] [--width W --height H] [--frames N] [--dither blue|bayer] [--codec v2|v1] [--hysteresis F] [--contrast F] [--raw-gray] [--loop]
+bitframe ingest <frames_dir|-> [-o <out.bvid|out.gif|-> | --mode ascii-rgb|half|kitty] [--filter none|painterly] [--fps N] [--width W --height H] [--frames N] [--scale 1|2|3] [--sync auto|on|off] [--dither blue|bayer] [--codec v2|v1] [--hysteresis F] [--contrast F] [--raw-gray] [--loop]
 ```
-Streams sorted `.pgm` (`P5`) / `.ppm` (`P6`) directories or piped `stdin` (`P5`/`P6` frames or `--raw-gray --width W --height H`) through BT.709 luminance + spatiotemporal blue-noise/Bayer quantization directly into `.bvid` in O(1) RAM.
+Streams sorted `.pgm` (`P5`) / `.ppm` (`P6`) directories or piped `stdin` (`P5`/`P6` frames or `--raw-gray --width W --height H`) directly into `.bvid`, animated 256-color `.gif`, or live 24-bit terminal playback (`--mode ascii-rgb|half|kitty`). `--filter painterly` blends an O(1)-RAM temporal trail accumulator (`0.35 * curr + 0.65 * prev`) with separable box softening across frames.
 
-### `export` — Built-In Pure-Rust 1-Bit GIF89a
+### `export` — Built-In Pure-Rust GIF89a (`1bit` 2-Color & `color` 256-Color)
 ```bash
 bitframe export <in.bvid|scene.bscene> -o <out.gif> [--scale 1|2|3] [--loop] [--threads|-t N]
 ```
-Streams frames directly through a 2-color GIF89a + variable-code-width LZW encoder in O(1) RAM.
+Streams `1bit` scenes/`.bvid` through a 2-color LZW encoder and `pipeline color` scenes through a 256-color perceptual `6×7×6 + 4 grays` Bayer-dithered GIF89a encoder in O(1) RAM.
 
 ### `inspect` — Diagnostic 1-Bit `.pbm` Passes
 ```bash
@@ -94,3 +94,36 @@ shot clearing_reveal {
 
 - `transition`: `cut` or `dissolve` (incoming transition from previous shot).
 - `transition_secs`: dissolve duration (`0.0 <= transition_secs <= duration`).
+
+---
+
+## Color Atmospheric Pipeline (`v0.5.0`)
+
+Set `pipeline color` (top-level or inside `render { ... }`) to use the 2D layered procedural RGB painter + separable bloom/haze compositor (`160×90` defaults to `--mode ascii-rgb`; also works cleanly with `--mode half` and `--mode kitty`):
+
+```text
+pipeline color
+scene_preset lakeside_seasons   # or weather_waterfall
+
+render {
+    width 160                   # any even W,H in 16..=2048
+    height 90
+    fps 30
+    duration 24.0
+    loop true
+}
+
+atmosphere {
+    palette auto                # auto | warm_autumn | winter_frost | summer_dusk | moonlit_storm
+    season_cycle true           # true | false
+    seed 2026
+    water_level 0.62            # 0.25..0.85 normalized horizon fraction
+    wind 0.70
+    rain 0.0
+    snow 0.75
+    fireflies 22                # particle count (0..=256)
+    bloom_threshold 0.66
+    bloom_strength 0.90
+    haze_strength 0.22
+}
+```

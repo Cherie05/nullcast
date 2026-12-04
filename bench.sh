@@ -15,8 +15,10 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo ""
-echo "=== 3. Benchmarking v0.4.0 & legacy canonical scenes + SHA-256 determinism gate ==="
+echo "=== 3. Benchmarking v0.5.0, v0.4.0 & legacy canonical scenes + SHA-256 determinism gate ==="
 for scene in \
+    scenes/v0.5/lakeside_seasons_24s.bscene \
+    scenes/v0.5/weather_waterfall_20s.bscene \
     scenes/v0.4/skyline_colonnade_loop_6s.bscene \
     scenes/v0.4/citadel_short_film_12s.bscene \
     scenes/v0.4/kinetic_array_orbit_8s.bscene \
@@ -31,8 +33,12 @@ do
 done
 
 echo ""
-echo "=== 4. Verifying < 32 MB Peak RSS on 900-frame bake & Braille preset ==="
+echo "=== 4. Verifying < 16 MB Peak RSS (color) and < 32 MB Peak RSS (1bit) ==="
 if command -v /usr/bin/time >/dev/null 2>&1; then
+    echo "--- v0.5 Lakeside Seasons (160x90, 24s) Bench RSS ---"
+    /usr/bin/time -v "$BIN" bench scenes/v0.5/lakeside_seasons_24s.bscene 2>&1 | grep -E "Maximum resident set|Elapsed|t1 == t4"
+    echo "--- v0.5 Weather Waterfall (160x90, 20s) GIF Export (scale=2) RSS ---"
+    /usr/bin/time -v "$BIN" export scenes/v0.5/weather_waterfall_20s.bscene -o "$TMP_DIR/waterfall.gif" --scale 2 --loop 2>&1 | grep -E "Maximum resident set|Elapsed|exported "
     echo "--- 30s Forest Walk (128x36) RSS ---"
     /usr/bin/time -v "$BIN" bake scenes/v0.1/forest_walk_30s.bscene -o "$TMP_DIR/forest_bin.bvid" 2>&1 | grep -E "Maximum resident set|Elapsed|baked "
     echo "--- 30s Forest Walk (256x144 Braille preset) RSS ---"

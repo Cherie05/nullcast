@@ -1,0 +1,29 @@
+# Engine v0.5.0 — Atmospheric 4-Season Willow Lakeside (24s seamless loop)
+# Best live preview:
+#   bitframe live scenes/v0.5/lakeside_seasons_24s.bscene --mode ascii-rgb
+#   bitframe live scenes/v0.5/lakeside_seasons_24s.bscene --mode half
+
+pipeline color
+scene_preset lakeside_seasons
+
+render {
+    width 160
+    height 90
+    fps 30
+    duration 24.0
+    loop true
+}
+
+atmosphere {
+    palette auto
+    season_cycle true
+    seed 2026
+    water_level 0.62
+    wind 0.70
+    rain 0.0
+    snow 0.75
+    fireflies 22
+    bloom_threshold 0.66
+    bloom_strength 0.90
+    haze_strength 0.22
+}

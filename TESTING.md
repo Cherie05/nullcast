@@ -33,19 +33,23 @@ All builds and test runs follow the low-RAM workstation guardrails:
    - Verifies `GIF89a` header, `NETSCAPE2.0` loop extension, 4096-code dictionary resets with lossless LZW decode round-trip, and `0x3B` trailer.
    - Verifies `.bvid` v2 `8×8` tile-mask codec round-trips bit-identically and retains full `.bvid` v1 backward compatibility across all canonical scenes.
    - Verifies `HotReloader` preserves the last valid scene on syntax/validation errors and recovers cleanly once fixed.
-   - Verifies multi-shot `cut` / `dissolve` boundary frame alignment and backward compatibility with all v0.1 `.bscene` files.
+   - Verifies multi-shot `cut` / `dissolve` boundary frame alignment and backward compatibility with all `v0.1`–`v0.5` `.bscene` files.
 8. **External Media Ingest, Pipe Streaming, Adversarial Codec Hardening & WASM Core (`src/ingest.rs`, `tests/codec_hardening.rs`, `wasm/src/lib.rs`):**
-   - Verifies sorted `.pgm` (`P5`) / `.ppm` (`P6`) ingest, Netpbm single-byte whitespace preservation (`0x0A`/`0x20` first pixel safety), `--raw-gray` stream error handling, and `bake -o - | inspect-bvid -` O(1)-RAM piping.
+   - Verifies sorted `.pgm` (`P5`) / `.ppm` (`P6`) ingest, Netpbm single-byte whitespace preservation (`0x0A`/`0x20` first pixel safety), `--raw-gray` stream error handling, `--filter painterly` (`0.35 * curr + 0.65 * prev`) temporal trail + 256-color GIF export, and `bake -o - | inspect-bvid -` O(1)-RAM piping.
    - `tests/codec_hardening.rs`: feeds truncated headers, `u32::MAX` counts/payloads, overflow dimensions, corrupt v2 tile masks, corrupt RLE tags, malformed/non-monotonic `BVIX` seek entries (including delta pointers), and a 600-case deterministic byte-mutation corpus — verifying zero panics and bounded allocations.
-   - `wasm/` unit tests + `./scripts/build-wasm.sh`: verifies safe `bf_alloc_input` / `bf_parse_scene` / `bf_render_frame` ABI natively and in `wasm32-unknown-unknown`.
+   - `wasm/` unit tests + `./scripts/build-wasm.sh`: verifies safe `bf_alloc_input` / `bf_parse_scene` / `bf_render_frame` / `bf_render_rgba_frame` ABI natively and in `wasm32-unknown-unknown` for both `1bit` and `color` scenes.
+9. **Truecolor Atmospheric Pipeline, Blur/Bloom & 256-Color GIF (`src/color.rs`, `src/post.rs`, `src/layers.rs`, `src/present.rs`, `src/gif.rs`):**
+   - Verifies `fbm_2d` determinism, seasonal blending, planar water reflection symmetry, `NaN`-safe separable box blur + bloom headroom, `--mode ascii-rgb` escape coalescing & dirty cell-span diffing at `160×90`, `-t 1 == -t 4` bit-exact parity across `lakeside_seasons` & `weather_waterfall`, and 256-color LZW dictionary reset round-trips.
 
 ---
 
 ## Tier 2 — Bit-Identical Determinism Gate
 
-Baking any scene with `-t 1` and `-t 4` MUST emit identical `.bvid` SHA-256 digests:
+Baking or benchmarking any scene with `-t 1` and `-t 4` MUST emit identical SHA-256 digests:
 
 ```bash
+./target/release/bitframe bench scenes/v0.5/lakeside_seasons_24s.bscene
+./target/release/bitframe bench scenes/v0.5/weather_waterfall_20s.bscene
 ./target/release/bitframe bench scenes/v0.4/skyline_colonnade_loop_6s.bscene
 ./target/release/bitframe bench scenes/v0.4/citadel_short_film_12s.bscene
 ./target/release/bitframe bench scenes/v0.4/kinetic_array_orbit_8s.bscene
