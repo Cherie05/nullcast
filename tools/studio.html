@@ -373,7 +373,7 @@
     <textarea id="sourceOut" readonly></textarea>
     <div style="font-size:11px;color:var(--muted);">
       Run locally:<br>
-      <code id="cliSample">./target/release/bitframe live scenes/v0.1/forest_walk_30s.bscene --mode bin</code>
+      <code id="cliSample">./target/release/bitframe live scenes/v0.5/lakeside_seasons_24s.bscene --mode ascii-rgb</code>
     </div>
   </div>
 </main>
@@ -1051,9 +1051,9 @@
     validateState();
     $("sourceOut").value = buildBsceneText();
     const isColor = (state.render.pipeline || "1bit") === "color";
-    const dir = isColor ? "v0.5" : "v0.1";
+    const dir = isColor ? "scenes/v0.5" : "archive/scenes/v0.1";
     const mode = isColor ? "ascii-rgb" : "bin";
-    $("cliSample").textContent = `./target/release/bitframe live scenes/${dir}/${state.name || "scene.bscene"} --mode ${mode}`;
+    $("cliSample").textContent = `./target/release/bitframe live ${dir}/${state.name || "scene.bscene"} --mode ${mode}`;
     $("cmdHint").textContent = `bitframe live ... --mode ${mode}`;
     syncWasmScene();
     drawPreviews();

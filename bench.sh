@@ -15,18 +15,18 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo ""
-echo "=== 3. Benchmarking v0.5.0, v0.4.0 & legacy canonical scenes + SHA-256 determinism gate ==="
+echo "=== 3. Benchmarking v0.5.0 (latest) & archived v0.1–v0.4 canonical scenes + SHA-256 determinism gate ==="
 for scene in \
     scenes/v0.5/lakeside_seasons_24s.bscene \
     scenes/v0.5/weather_waterfall_20s.bscene \
-    scenes/v0.4/skyline_colonnade_loop_6s.bscene \
-    scenes/v0.4/citadel_short_film_12s.bscene \
-    scenes/v0.4/kinetic_array_orbit_8s.bscene \
-    scenes/v0.2/forest_short_film_20s.bscene \
-    scenes/v0.1/forest_walk_30s.bscene \
-    scenes/v0.1/loop_rain_4s.bscene \
-    scenes/v0.1/loop_tunnel_4s.bscene \
-    scenes/v0.1/monolith_orbit_10s.bscene
+    archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene \
+    archive/scenes/v0.4/citadel_short_film_12s.bscene \
+    archive/scenes/v0.4/kinetic_array_orbit_8s.bscene \
+    archive/scenes/v0.2/forest_short_film_20s.bscene \
+    archive/scenes/v0.1/forest_walk_30s.bscene \
+    archive/scenes/v0.1/loop_rain_4s.bscene \
+    archive/scenes/v0.1/loop_tunnel_4s.bscene \
+    archive/scenes/v0.1/monolith_orbit_10s.bscene
 do
     echo "--- $scene ---"
     "$BIN" bench "$scene"
@@ -40,36 +40,36 @@ if command -v /usr/bin/time >/dev/null 2>&1; then
     echo "--- v0.5 Weather Waterfall (160x90, 20s) GIF Export (scale=2) RSS ---"
     /usr/bin/time -v "$BIN" export scenes/v0.5/weather_waterfall_20s.bscene -o "$TMP_DIR/waterfall.gif" --scale 2 --loop 2>&1 | grep -E "Maximum resident set|Elapsed|exported "
     echo "--- 30s Forest Walk (128x36) RSS ---"
-    /usr/bin/time -v "$BIN" bake scenes/v0.1/forest_walk_30s.bscene -o "$TMP_DIR/forest_bin.bvid" 2>&1 | grep -E "Maximum resident set|Elapsed|baked "
+    /usr/bin/time -v "$BIN" bake archive/scenes/v0.1/forest_walk_30s.bscene -o "$TMP_DIR/forest_bin.bvid" 2>&1 | grep -E "Maximum resident set|Elapsed|baked "
     echo "--- 30s Forest Walk (256x144 Braille preset) RSS ---"
-    /usr/bin/time -v "$BIN" bake scenes/v0.1/forest_walk_30s.bscene --width 256 --height 144 -o "$TMP_DIR/forest_braille.bvid" 2>&1 | grep -E "Maximum resident set|Elapsed|baked "
+    /usr/bin/time -v "$BIN" bake archive/scenes/v0.1/forest_walk_30s.bscene --width 256 --height 144 -o "$TMP_DIR/forest_braille.bvid" 2>&1 | grep -E "Maximum resident set|Elapsed|baked "
 else
-    "$BIN" bake scenes/v0.1/forest_walk_30s.bscene -o "$TMP_DIR/forest_bin.bvid"
+    "$BIN" bake archive/scenes/v0.1/forest_walk_30s.bscene -o "$TMP_DIR/forest_bin.bvid"
 fi
 
 echo ""
 echo "=== 5. Verifying loop frame-0 == frame-N inspect PBM parity ==="
-"$BIN" inspect scenes/v0.4/skyline_colonnade_loop_6s.bscene --frame 0 --out-dir "$TMP_DIR/sky_f0"
-"$BIN" inspect scenes/v0.4/skyline_colonnade_loop_6s.bscene --frame 180 --out-dir "$TMP_DIR/sky_f180"
+"$BIN" inspect archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene --frame 0 --out-dir "$TMP_DIR/sky_f0"
+"$BIN" inspect archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene --frame 180 --out-dir "$TMP_DIR/sky_f180"
 cmp "$TMP_DIR/sky_f0/depth.pbm" "$TMP_DIR/sky_f180/depth.pbm"
 cmp "$TMP_DIR/sky_f0/dither.pbm" "$TMP_DIR/sky_f180/dither.pbm"
 echo "v0.4/skyline_colonnade_loop_6s frame 0 == frame 180 inspect PBMs: EXACT MATCH"
 
-"$BIN" inspect scenes/v0.4/kinetic_array_orbit_8s.bscene --frame 0 --out-dir "$TMP_DIR/kin_f0"
-"$BIN" inspect scenes/v0.4/kinetic_array_orbit_8s.bscene --frame 240 --out-dir "$TMP_DIR/kin_f240"
+"$BIN" inspect archive/scenes/v0.4/kinetic_array_orbit_8s.bscene --frame 0 --out-dir "$TMP_DIR/kin_f0"
+"$BIN" inspect archive/scenes/v0.4/kinetic_array_orbit_8s.bscene --frame 240 --out-dir "$TMP_DIR/kin_f240"
 cmp "$TMP_DIR/kin_f0/depth.pbm" "$TMP_DIR/kin_f240/depth.pbm"
 cmp "$TMP_DIR/kin_f0/dither.pbm" "$TMP_DIR/kin_f240/dither.pbm"
 echo "v0.4/kinetic_array_orbit_8s frame 0 == frame 240 inspect PBMs: EXACT MATCH"
 
-"$BIN" inspect scenes/v0.1/loop_rain_4s.bscene --frame 0 --out-dir "$TMP_DIR/rain_f0"
-"$BIN" inspect scenes/v0.1/loop_rain_4s.bscene --frame 120 --out-dir "$TMP_DIR/rain_f120"
+"$BIN" inspect archive/scenes/v0.1/loop_rain_4s.bscene --frame 0 --out-dir "$TMP_DIR/rain_f0"
+"$BIN" inspect archive/scenes/v0.1/loop_rain_4s.bscene --frame 120 --out-dir "$TMP_DIR/rain_f120"
 cmp "$TMP_DIR/rain_f0/depth.pbm" "$TMP_DIR/rain_f120/depth.pbm"
 cmp "$TMP_DIR/rain_f0/luma.pbm" "$TMP_DIR/rain_f120/luma.pbm"
 cmp "$TMP_DIR/rain_f0/dither.pbm" "$TMP_DIR/rain_f120/dither.pbm"
 echo "v0.1/loop_rain_4s frame 0 == frame 120 inspect PBMs: EXACT MATCH"
 
-"$BIN" inspect scenes/v0.1/loop_tunnel_4s.bscene --frame 0 --out-dir "$TMP_DIR/tun_f0"
-"$BIN" inspect scenes/v0.1/loop_tunnel_4s.bscene --frame 120 --out-dir "$TMP_DIR/tun_f120"
+"$BIN" inspect archive/scenes/v0.1/loop_tunnel_4s.bscene --frame 0 --out-dir "$TMP_DIR/tun_f0"
+"$BIN" inspect archive/scenes/v0.1/loop_tunnel_4s.bscene --frame 120 --out-dir "$TMP_DIR/tun_f120"
 cmp "$TMP_DIR/tun_f0/depth.pbm" "$TMP_DIR/tun_f120/depth.pbm"
 cmp "$TMP_DIR/tun_f0/luma.pbm" "$TMP_DIR/tun_f120/luma.pbm"
 cmp "$TMP_DIR/tun_f0/dither.pbm" "$TMP_DIR/tun_f120/dither.pbm"

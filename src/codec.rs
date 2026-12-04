@@ -1374,13 +1374,13 @@ mod tests {
 
         let dir = scoped_tmp_dir("v1_v2_roundtrip");
         let scenes = [
-            "scenes/v0.1/forest_walk_30s.bscene",
-            "scenes/v0.1/loop_rain_4s.bscene",
-            "scenes/v0.1/loop_tunnel_4s.bscene",
-            "scenes/v0.1/monolith_orbit_10s.bscene",
-            "scenes/v0.4/skyline_colonnade_loop_6s.bscene",
-            "scenes/v0.4/citadel_short_film_12s.bscene",
-            "scenes/v0.4/kinetic_array_orbit_8s.bscene",
+            "archive/scenes/v0.1/forest_walk_30s.bscene",
+            "archive/scenes/v0.1/loop_rain_4s.bscene",
+            "archive/scenes/v0.1/loop_tunnel_4s.bscene",
+            "archive/scenes/v0.1/monolith_orbit_10s.bscene",
+            "archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene",
+            "archive/scenes/v0.4/citadel_short_film_12s.bscene",
+            "archive/scenes/v0.4/kinetic_array_orbit_8s.bscene",
         ];
 
         for (idx, scene_path) in scenes.iter().enumerate() {
