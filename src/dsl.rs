@@ -12,8 +12,24 @@ pub const MAX_PIXELS: u64 = 2_000_000;
 pub const MAX_FRAMES: u32 = 18_000;
 pub const MAX_FPS: u32 = 240;
 pub const MAX_PRIMITIVES: usize = 4096;
+pub const MAX_SHOTS: usize = 256;
 pub const MAX_STEPS_LIMIT: u32 = 160;
 pub const MAX_SCENE_FILE_BYTES: usize = 1_048_576;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionKind {
+    Cut,
+    Dissolve,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShotSpec {
+    pub name: String,
+    pub duration: f32,
+    pub camera: CameraConfig,
+    pub transition: TransitionKind,
+    pub transition_secs: f32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DitherKind {
@@ -179,11 +195,20 @@ pub struct SceneSpec {
     pub light: LightConfig,
     pub biome: BiomeConfig,
     pub primitives: Vec<PrimitiveSpec>,
+    pub shots: Vec<ShotSpec>,
 }
 
 impl SceneSpec {
+    pub fn total_duration(&self) -> f32 {
+        if self.shots.is_empty() {
+            self.render.duration
+        } else {
+            self.shots.iter().map(|s| s.duration).sum()
+        }
+    }
+
     pub fn frame_count(&self) -> u32 {
-        let frames = (self.render.duration as f64) * (self.render.fps as f64);
+        let frames = (self.total_duration() as f64) * (self.render.fps as f64);
         frames.round().clamp(1.0, MAX_FRAMES as f64) as u32
     }
 
@@ -236,13 +261,14 @@ impl SceneSpec {
                 r.fps, MAX_FPS
             )));
         }
-        if !r.duration.is_finite() || r.duration <= 0.0 {
+        let total_dur = self.total_duration();
+        if !total_dur.is_finite() || total_dur <= 0.0 {
             return Err(Error::Validation(format!(
                 "duration {} must be finite and > 0",
-                r.duration
+                total_dur
             )));
         }
-        let frames_f64 = (r.duration as f64) * (r.fps as f64);
+        let frames_f64 = (total_dur as f64) * (r.fps as f64);
         if !frames_f64.is_finite() || frames_f64.round() < 1.0 || frames_f64.round() > MAX_FRAMES as f64 {
             return Err(Error::Validation(format!(
                 "total frame count ({:.1}) out of allowed range [1..={}]",
@@ -268,24 +294,7 @@ impl SceneSpec {
             )));
         }
 
-        let c = &self.camera;
-        if !vec3_finite(c.pos) || !vec3_finite(c.target) {
-            return Err(Error::Validation("camera vectors must be finite".into()));
-        }
-        if !c.fov.is_finite() || c.fov <= 1.0 || c.fov >= 179.0 {
-            return Err(Error::Validation(format!(
-                "camera fov {} out of range (1.0..179.0)",
-                c.fov
-            )));
-        }
-        if !c.speed.is_finite()
-            || !c.bob.is_finite()
-            || !c.sway.is_finite()
-            || !c.radius.is_finite()
-            || c.radius < 0.0
-        {
-            return Err(Error::Validation("camera numeric parameters invalid".into()));
-        }
+        validate_camera(&self.camera)?;
 
         let l = &self.light;
         if !vec3_finite(l.dir)
@@ -326,8 +335,55 @@ impl SceneSpec {
             validate_primitive(idx, p)?;
         }
 
+        if self.shots.len() > MAX_SHOTS {
+            return Err(Error::Validation(format!(
+                "shot count {} exceeds hard cap {}",
+                self.shots.len(),
+                MAX_SHOTS
+            )));
+        }
+        for (idx, s) in self.shots.iter().enumerate() {
+            if !s.duration.is_finite() || s.duration <= 0.0 {
+                return Err(Error::Validation(format!(
+                    "shot #{idx} ('{}') duration must be > 0",
+                    s.name
+                )));
+            }
+            if !s.transition_secs.is_finite()
+                || s.transition_secs < 0.0
+                || s.transition_secs > s.duration
+            {
+                return Err(Error::Validation(format!(
+                    "shot #{idx} ('{}') transition_secs invalid",
+                    s.name
+                )));
+            }
+            validate_camera(&s.camera)?;
+        }
+
         Ok(())
     }
+}
+
+fn validate_camera(c: &CameraConfig) -> Result<()> {
+    if !vec3_finite(c.pos) || !vec3_finite(c.target) {
+        return Err(Error::Validation("camera vectors must be finite".into()));
+    }
+    if !c.fov.is_finite() || c.fov <= 1.0 || c.fov >= 179.0 {
+        return Err(Error::Validation(format!(
+            "camera fov {} out of range (1.0..179.0)",
+            c.fov
+        )));
+    }
+    if !c.speed.is_finite()
+        || !c.bob.is_finite()
+        || !c.sway.is_finite()
+        || !c.radius.is_finite()
+        || c.radius < 0.0
+    {
+        return Err(Error::Validation("camera numeric parameters invalid".into()));
+    }
+    Ok(())
 }
 
 fn vec3_finite(v: Vec3) -> bool {
@@ -615,6 +671,22 @@ impl<'a> Cursor<'a> {
     }
 }
 
+struct RawShot {
+    name: String,
+    duration: Option<f32>,
+    path: Option<CameraPath>,
+    pos: Option<Vec3>,
+    target: Option<Vec3>,
+    speed: Option<f32>,
+    bob: Option<f32>,
+    fov: Option<f32>,
+    sway: Option<f32>,
+    radius: Option<f32>,
+    transition: TransitionKind,
+    transition_secs: Option<f32>,
+    line: usize,
+}
+
 pub fn parse_scene(src: &str) -> Result<SceneSpec> {
     let tokens = tokenize(src)?;
     let mut cur = Cursor {
@@ -628,10 +700,23 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
     let mut seen_biome = false;
     let mut render_fov_override: Option<f32> = None;
     let mut camera_fov_set = false;
+    let mut raw_shots: Vec<RawShot> = Vec::new();
 
     while let Some(block_tok) = cur.next() {
         let block_name = block_tok.text.as_str();
         let block_line = block_tok.line;
+        if block_name == "shot" {
+            if raw_shots.len() >= MAX_SHOTS {
+                return Err(Error::Validation(format!(
+                    "shot count exceeds hard cap {}",
+                    MAX_SHOTS
+                )));
+            }
+            let shot_name = cur.next_ident("shot name")?.text.clone();
+            cur.expect("{")?;
+            raw_shots.push(parse_shot_block(&shot_name, block_line, &mut cur)?);
+            continue;
+        }
         cur.expect("{")?;
 
         match block_name {
@@ -700,8 +785,122 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
         }
     }
 
+    for rs in raw_shots {
+        let duration = rs.duration.ok_or_else(|| Error::Parse {
+            line: rs.line,
+            message: format!("shot '{}' missing required 'duration'", rs.name),
+        })?;
+        let mut cam = spec.camera.clone();
+        if let Some(p) = rs.path {
+            cam.path = p;
+        }
+        if let Some(pos) = rs.pos {
+            cam.pos = pos;
+        }
+        if let Some(target) = rs.target {
+            cam.target = target;
+        }
+        if let Some(speed) = rs.speed {
+            cam.speed = speed;
+        }
+        if let Some(bob) = rs.bob {
+            cam.bob = bob;
+        }
+        if let Some(fov) = rs.fov {
+            cam.fov = fov;
+        }
+        if let Some(sway) = rs.sway {
+            cam.sway = sway;
+        }
+        if let Some(radius) = rs.radius {
+            cam.radius = radius;
+        }
+        let default_trans_secs = match rs.transition {
+            TransitionKind::Cut => 0.0,
+            TransitionKind::Dissolve => 0.8f32.min(duration * 0.5),
+        };
+        spec.shots.push(ShotSpec {
+            name: rs.name,
+            duration,
+            camera: cam,
+            transition: rs.transition,
+            transition_secs: rs.transition_secs.unwrap_or(default_trans_secs),
+        });
+    }
+
     spec.validate()?;
     Ok(spec)
+}
+
+fn parse_camera_path_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<CameraPath> {
+    let p = cur.next_ident(ctx)?;
+    match p.text.as_str() {
+        "static" => Ok(CameraPath::Static),
+        "walk" => Ok(CameraPath::Walk),
+        "orbit" => Ok(CameraPath::Orbit),
+        "tunnel" => Ok(CameraPath::Tunnel),
+        other => Err(Error::Parse {
+            line: p.line,
+            message: format!("unknown camera path '{other}' (expected static|walk|orbit|tunnel)"),
+        }),
+    }
+}
+
+fn parse_shot_block(name: &str, block_line: usize, cur: &mut Cursor<'_>) -> Result<RawShot> {
+    let mut rs = RawShot {
+        name: name.to_string(),
+        duration: None,
+        path: None,
+        pos: None,
+        target: None,
+        speed: None,
+        bob: None,
+        fov: None,
+        sway: None,
+        radius: None,
+        transition: TransitionKind::Cut,
+        transition_secs: None,
+        line: block_line,
+    };
+    loop {
+        let tok = cur.next_ident("shot field or '}'")?;
+        match tok.text.as_str() {
+            "}" => return Ok(rs),
+            "duration" => rs.duration = Some(cur.next_f32("shot.duration")?),
+            "camera" | "path" => rs.path = Some(parse_camera_path_token(cur, "shot.camera")?),
+            "pos" => rs.pos = Some(cur.next_vec3("shot.pos")?),
+            "target" => rs.target = Some(cur.next_vec3("shot.target")?),
+            "speed" => rs.speed = Some(cur.next_f32("shot.speed")?),
+            "bob" => rs.bob = Some(cur.next_f32("shot.bob")?),
+            "fov" => rs.fov = Some(cur.next_f32("shot.fov")?),
+            "sway" => rs.sway = Some(cur.next_f32("shot.sway")?),
+            "radius" => rs.radius = Some(cur.next_f32("shot.radius")?),
+            "transition" => {
+                let t = cur.next_ident("shot.transition")?;
+                rs.transition = match t.text.as_str() {
+                    "cut" => TransitionKind::Cut,
+                    "dissolve" => TransitionKind::Dissolve,
+                    other => {
+                        return Err(Error::Parse {
+                            line: t.line,
+                            message: format!(
+                                "unknown transition '{other}' (expected cut|dissolve)"
+                            ),
+                        });
+                    }
+                };
+            }
+            "transition_secs" => {
+                rs.transition_secs = Some(cur.next_f32("shot.transition_secs")?);
+            }
+            other => {
+                return Err(Error::Parse {
+                    line: tok.line,
+                    message: format!("unknown field '{other}' in shot block"),
+                });
+            }
+        }
+    }
 }
 
 fn parse_render_block(
@@ -754,23 +953,7 @@ fn parse_camera_block(
         let tok = cur.next_ident("camera field or '}'")?;
         match tok.text.as_str() {
             "}" => return Ok(()),
-            "path" => {
-                let p = cur.next_ident("camera.path")?;
-                c.path = match p.text.as_str() {
-                    "static" => CameraPath::Static,
-                    "walk" => CameraPath::Walk,
-                    "orbit" => CameraPath::Orbit,
-                    "tunnel" => CameraPath::Tunnel,
-                    other => {
-                        return Err(Error::Parse {
-                            line: p.line,
-                            message: format!(
-                                "unknown camera path '{other}' (expected static|walk|orbit|tunnel)"
-                            ),
-                        });
-                    }
-                };
-            }
+            "path" => c.path = parse_camera_path_token(cur, "camera.path")?,
             "pos" => c.pos = cur.next_vec3("camera.pos")?,
             "target" => c.target = cur.next_vec3("camera.target")?,
             "speed" => c.speed = cur.next_f32("camera.speed")?,
@@ -1126,5 +1309,53 @@ mod tests {
         assert!(validate_output_path(Path::new("")).is_err());
         assert!(validate_output_path(Path::new("out/render.bvid")).is_ok());
         assert!(validate_output_path(Path::new("/tmp/bitframe_out/a.bvid")).is_ok());
+    }
+
+    #[test]
+    fn parses_multishot_timeline_and_validates_bounds() {
+        let src = r#"
+            render { width 64 height 32 fps 30 }
+            camera { path walk pos 0 1.6 0 target 0 1.4 -5 fov 58 }
+            shot intro {
+                duration 2.5
+                camera walk
+                speed 1.5
+                transition cut
+            }
+            shot reveal {
+                duration 3.5
+                camera orbit
+                pos 0 2.2 -18
+                target 0 1.5 -24
+                radius 6.0
+                transition dissolve
+                transition_secs 1.0
+            }
+        "#;
+        let spec = parse_scene(src).unwrap();
+        assert_eq!(spec.shots.len(), 2);
+        assert!((spec.total_duration() - 6.0).abs() < 1e-5);
+        assert_eq!(spec.frame_count(), 180);
+        assert_eq!(spec.shots[1].transition, TransitionKind::Dissolve);
+
+        // Reject shot missing duration or transition_secs > duration
+        assert!(parse_scene("render { width 64 height 32 } shot s1 { camera walk }").is_err());
+        assert!(parse_scene(
+            "render { width 64 height 32 } shot s1 { duration 1.0 transition dissolve transition_secs 2.0 }"
+        ).is_err());
+    }
+
+    #[test]
+    fn canonical_scenes_remain_backward_compatible() {
+        for name in [
+            "scenes/forest_walk_30s.bscene",
+            "scenes/loop_rain_4s.bscene",
+            "scenes/loop_tunnel_4s.bscene",
+            "scenes/monolith_orbit_10s.bscene",
+            "scenes/forest_short_film_20s.bscene",
+        ] {
+            let spec = load_scene_file(Path::new(name)).expect(name);
+            assert!(spec.frame_count() >= 1);
+        }
     }
 }

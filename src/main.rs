@@ -1,27 +1,38 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitframe::accel::SceneAccel;
 use bitframe::codec::{
-    bake_scene_to_bvid, pack_diagnostic_bayer, sha256_file, write_pbm_p4, BvidReader,
+    bake_scene_to_bvid, pack_diagnostic_bayer, sha256_file, write_pbm_p4, BvidReader, BVID_MAGIC,
 };
-use bitframe::dsl::{load_scene_file, validate_output_path};
-use bitframe::present::{FramePacer, Presenter, TerminalGuard};
+use bitframe::dsl::{load_scene_file, validate_output_path, SceneSpec};
+use bitframe::gif::GifWriter;
+use bitframe::present::{
+    restore_stty_if_saved, spawn_input_listener, FramePacer, InputEvent, Presenter, RawInputGuard,
+    TerminalGuard,
+};
 use bitframe::quantize::{quantize_full_frame, quantize_tile_swar};
 use bitframe::render::{render_diagnostic_frame, render_packed_frame_with};
 use bitframe::{resolve_thread_count, CliOverrides, Error, PresentMode, Result};
 
+const SPEEDS: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
+
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Live {
+        scene: PathBuf,
+        mode: PresentMode,
+        overrides: CliOverrides,
+    },
+    Watch {
         scene: PathBuf,
         mode: PresentMode,
         overrides: CliOverrides,
@@ -35,6 +46,13 @@ enum Command {
         input: PathBuf,
         mode: PresentMode,
         loop_flag: bool,
+    },
+    Export {
+        input: PathBuf,
+        out: PathBuf,
+        scale: u32,
+        loop_flag: bool,
+        threads: Option<usize>,
     },
     Inspect {
         scene: PathBuf,
@@ -54,8 +72,10 @@ bitframe - CPU-only 1-bit procedural SDF scene and streaming video engine
 
 USAGE:
     bitframe live <scene.bscene> [--mode bin|braille|half] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
+    bitframe watch <scene.bscene> [--mode bin|braille|half] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
     bitframe bake <scene.bscene> -o <out.bvid> [--threads|-t N] [--width W] [--height H] [--fps N]
     bitframe play <in.bvid> [--mode bin|braille|half] [--loop]
+    bitframe export <in.bvid|scene.bscene> -o <out.gif> [--scale 1|2|3] [--loop] [--threads|-t N]
     bitframe inspect <scene.bscene> --frame F --out-dir <dir>
     bitframe bench <scene.bscene>
 "
@@ -78,6 +98,46 @@ fn parse_string_arg(flag: &str, val: Option<String>) -> Result<String> {
     val.ok_or_else(|| Error::Cli(format!("missing value for {flag}")))
 }
 
+fn parse_live_like_args<I>(
+    sub: &str,
+    mut args: I,
+) -> Result<(PathBuf, PresentMode, CliOverrides)>
+where
+    I: Iterator<Item = String>,
+{
+    let mut scene: Option<PathBuf> = None;
+    let mut mode = PresentMode::Bin;
+    let mut overrides = CliOverrides::default();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--mode" => {
+                let v = parse_string_arg("--mode", args.next())?;
+                mode = PresentMode::parse(&v)?;
+            }
+            "--loop" => overrides.loop_flag = Some(true),
+            "--threads" | "-t" => {
+                overrides.threads = Some(parse_usize_arg(&arg, args.next())?);
+            }
+            "--fps" => overrides.fps = Some(parse_u32_arg("--fps", args.next())?),
+            "--width" => overrides.width = Some(parse_u32_arg("--width", args.next())?),
+            "--height" => overrides.height = Some(parse_u32_arg("--height", args.next())?),
+            _ if arg.starts_with('-') => {
+                return Err(Error::Cli(format!("unknown flag '{arg}' for {sub}")));
+            }
+            _ => {
+                if scene.is_some() {
+                    return Err(Error::Cli(format!("unexpected positional arg '{arg}'")));
+                }
+                scene = Some(PathBuf::from(arg));
+            }
+        }
+    }
+
+    let scene = scene.ok_or_else(|| Error::Cli(format!("{sub} requires <scene.bscene>")))?;
+    Ok((scene, mode, overrides))
+}
+
 fn parse_args<I>(mut args: I) -> Result<Command>
 where
     I: Iterator<Item = String>,
@@ -89,37 +149,16 @@ where
     match sub.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "live" => {
-            let mut scene: Option<PathBuf> = None;
-            let mut mode = PresentMode::Bin;
-            let mut overrides = CliOverrides::default();
-
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--mode" => {
-                        let v = parse_string_arg("--mode", args.next())?;
-                        mode = PresentMode::parse(&v)?;
-                    }
-                    "--loop" => overrides.loop_flag = Some(true),
-                    "--threads" | "-t" => {
-                        overrides.threads = Some(parse_usize_arg(&arg, args.next())?);
-                    }
-                    "--fps" => overrides.fps = Some(parse_u32_arg("--fps", args.next())?),
-                    "--width" => overrides.width = Some(parse_u32_arg("--width", args.next())?),
-                    "--height" => overrides.height = Some(parse_u32_arg("--height", args.next())?),
-                    _ if arg.starts_with('-') => {
-                        return Err(Error::Cli(format!("unknown flag '{arg}' for live")));
-                    }
-                    _ => {
-                        if scene.is_some() {
-                            return Err(Error::Cli(format!("unexpected positional arg '{arg}'")));
-                        }
-                        scene = Some(PathBuf::from(arg));
-                    }
-                }
-            }
-
-            let scene = scene.ok_or_else(|| Error::Cli("live requires <scene.bscene>".into()))?;
+            let (scene, mode, overrides) = parse_live_like_args("live", args)?;
             Ok(Command::Live {
+                scene,
+                mode,
+                overrides,
+            })
+        }
+        "watch" => {
+            let (scene, mode, overrides) = parse_live_like_args("watch", args)?;
+            Ok(Command::Watch {
                 scene,
                 mode,
                 overrides,
@@ -192,6 +231,46 @@ where
                 loop_flag,
             })
         }
+        "export" => {
+            let mut input: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut scale = 1u32;
+            let mut loop_flag = false;
+            let mut threads: Option<usize> = None;
+
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-o" | "--out" => {
+                        out = Some(PathBuf::from(parse_string_arg(&arg, args.next())?));
+                    }
+                    "--scale" => scale = parse_u32_arg("--scale", args.next())?,
+                    "--loop" => loop_flag = true,
+                    "--threads" | "-t" => {
+                        threads = Some(parse_usize_arg(&arg, args.next())?);
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(Error::Cli(format!("unknown flag '{arg}' for export")));
+                    }
+                    _ => {
+                        if input.is_some() {
+                            return Err(Error::Cli(format!("unexpected positional arg '{arg}'")));
+                        }
+                        input = Some(PathBuf::from(arg));
+                    }
+                }
+            }
+
+            let input =
+                input.ok_or_else(|| Error::Cli("export requires <in.bvid|scene.bscene>".into()))?;
+            let out = out.ok_or_else(|| Error::Cli("export requires -o <out.gif>".into()))?;
+            Ok(Command::Export {
+                input,
+                out,
+                scale,
+                loop_flag,
+                threads,
+            })
+        }
         "inspect" => {
             let mut scene: Option<PathBuf> = None;
             let mut frame: Option<u32> = None;
@@ -247,6 +326,7 @@ where
 fn install_panic_terminal_restore() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        restore_stty_if_saved();
         let mut out = io::stdout().lock();
         let _ = out.write_all(b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
@@ -254,27 +334,279 @@ fn install_panic_terminal_restore() {
     }));
 }
 
-fn spawn_quit_watcher(stop: Arc<AtomicBool>) {
-    let _ = std::thread::Builder::new()
-        .name("quit-watcher".into())
-        .spawn(move || {
-            let mut stdin = io::stdin();
-            let mut buf = [0u8; 16];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if buf[..n]
-                            .iter()
-                            .any(|&b| matches!(b, b'q' | b'Q' | 0x03 | 0x1b))
-                        {
-                            stop.store(true, Ordering::Relaxed);
-                            break;
-                        }
+fn mode_label(mode: PresentMode) -> &'static str {
+    match mode {
+        PresentMode::Bin => "bin",
+        PresentMode::Braille => "braille",
+        PresentMode::Half => "half",
+    }
+}
+
+fn save_snapshot(frame: u32, width: u32, height: u32, curr: &[u64]) -> Result<String> {
+    let name = format!("snapshot_f{frame}.pbm");
+    write_pbm_p4(Path::new(&name), width, height, curr, true)?;
+    Ok(format!("saved {name}"))
+}
+
+struct HotReloader {
+    path: PathBuf,
+    overrides: CliOverrides,
+    last_mtime: Option<SystemTime>,
+    last_len: u64,
+    last_poll: Instant,
+    active_spec: SceneSpec,
+    last_error: Option<String>,
+}
+
+impl HotReloader {
+    fn new(path: PathBuf, overrides: CliOverrides) -> Result<Self> {
+        let meta = fs::metadata(&path)?;
+        let mut spec = load_scene_file(&path)?;
+        spec.apply_overrides(&overrides)?;
+        Ok(Self {
+            path,
+            overrides,
+            last_mtime: meta.modified().ok(),
+            last_len: meta.len(),
+            last_poll: Instant::now(),
+            active_spec: spec,
+            last_error: None,
+        })
+    }
+
+    fn poll_now(&mut self) -> bool {
+        self.last_poll = Instant::now();
+        let Ok(meta) = fs::metadata(&self.path) else {
+            return false;
+        };
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        if mtime == self.last_mtime && len == self.last_len {
+            return false;
+        }
+        self.last_mtime = mtime;
+        self.last_len = len;
+
+        match load_scene_file(&self.path).and_then(|mut s| {
+            s.apply_overrides(&self.overrides)?;
+            Ok(s)
+        }) {
+            Ok(new_spec) => {
+                self.active_spec = new_spec;
+                self.last_error = None;
+                true
+            }
+            Err(err) => {
+                let mut msg = format!("reload error: {err}");
+                if msg.len() > 110 {
+                    msg.truncate(107);
+                    msg.push_str("...");
+                }
+                self.last_error = Some(msg);
+                false
+            }
+        }
+    }
+
+    fn poll_if_due(&mut self) -> bool {
+        if self.last_poll.elapsed() >= Duration::from_millis(100) {
+            self.poll_now()
+        } else {
+            false
+        }
+    }
+}
+
+fn is_bvid_input(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bvid"))
+    {
+        return true;
+    }
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == BVID_MAGIC
+}
+
+fn run_live_or_watch(
+    scene_path: PathBuf,
+    initial_mode: PresentMode,
+    overrides: CliOverrides,
+    hot_reload: bool,
+) -> Result<()> {
+    let mut reloader = HotReloader::new(scene_path, overrides.clone())?;
+    let mut spec = reloader.active_spec.clone();
+    let threads = resolve_thread_count(overrides.threads);
+    let mut accel = SceneAccel::compile(&spec);
+
+    let mut frame_words = (spec.render.width as usize / 64) * (spec.render.height as usize);
+    let mut prev = vec![0u64; frame_words];
+    let mut curr = vec![0u64; frame_words];
+
+    install_panic_terminal_restore();
+    let _term_guard = TerminalGuard::enter()?;
+    let input_guard = RawInputGuard::enter();
+    let is_raw = input_guard.is_active();
+    let stop = Arc::new(AtomicBool::new(false));
+    let rx = spawn_input_listener(Arc::clone(&stop), is_raw);
+
+    let mut presenter = Presenter::new(spec.render.width, spec.render.height, initial_mode);
+    let mut pacer = FramePacer::new(spec.render.fps);
+    let mut speed_idx = 2usize;
+    let mut paused = false;
+    let mut frame = 0u32;
+    let mut first = true;
+    let mut dirty = true;
+    let mut hud_notice: Option<(String, Instant)> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                InputEvent::TogglePause => {
+                    paused = !paused;
+                    pacer.reset();
+                    dirty = true;
+                }
+                InputEvent::StepForward => {
+                    paused = true;
+                    let fc = spec.frame_count();
+                    frame = (frame + 1) % fc;
+                    dirty = true;
+                }
+                InputEvent::StepBackward => {
+                    paused = true;
+                    let fc = spec.frame_count();
+                    frame = (frame + fc - 1) % fc;
+                    dirty = true;
+                }
+                InputEvent::CycleMode => {
+                    presenter.cycle_mode();
+                    dirty = true;
+                }
+                InputEvent::SpeedDown => {
+                    if speed_idx > 0 {
+                        speed_idx -= 1;
+                        pacer.set_speed(SPEEDS[speed_idx]);
                     }
+                    dirty = true;
+                }
+                InputEvent::SpeedUp => {
+                    if speed_idx + 1 < SPEEDS.len() {
+                        speed_idx += 1;
+                        pacer.set_speed(SPEEDS[speed_idx]);
+                    }
+                    dirty = true;
+                }
+                InputEvent::Snapshot => {
+                    let msg = save_snapshot(frame, spec.render.width, spec.render.height, &curr)?;
+                    hud_notice = Some((msg, Instant::now()));
+                    dirty = true;
+                }
+                InputEvent::Quit => {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
                 }
             }
-        });
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        if hot_reload && reloader.poll_if_due() {
+            spec = reloader.active_spec.clone();
+            accel = SceneAccel::compile(&spec);
+            let new_words = (spec.render.width as usize / 64) * (spec.render.height as usize);
+            if new_words != frame_words {
+                frame_words = new_words;
+                prev.resize(frame_words, 0);
+                curr.resize(frame_words, 0);
+                presenter.resize(spec.render.width, spec.render.height);
+                first = true;
+            }
+            let fc = spec.frame_count();
+            frame = frame.min(fc.saturating_sub(1));
+            pacer = FramePacer::new(spec.render.fps);
+            pacer.set_speed(SPEEDS[speed_idx]);
+            hud_notice = Some(("reloaded scene".into(), Instant::now()));
+            dirty = true;
+        }
+
+        if let Some((_, ts)) = &hud_notice {
+            if ts.elapsed() >= Duration::from_secs(2) {
+                hud_notice = None;
+                dirty = true;
+            }
+        }
+
+        if !paused || dirty {
+            let has_prev = !first;
+            render_packed_frame_with(
+                &spec,
+                &accel,
+                frame,
+                threads,
+                &prev,
+                &mut curr,
+                |s, tx, y0, rows, stride_words, tile_luma, p_band, c_band| {
+                    quantize_tile_swar(
+                        s,
+                        tx,
+                        y0,
+                        rows,
+                        stride_words,
+                        tile_luma,
+                        p_band,
+                        c_band,
+                        has_prev,
+                    );
+                },
+            );
+
+            let fc = spec.frame_count();
+            let hud_str = if let Some(err) = &reloader.last_error {
+                Some(err.clone())
+            } else if paused || hud_notice.is_some() || hot_reload || is_raw {
+                let state = if paused { "PAUSE" } else { "PLAY" };
+                let note = hud_notice
+                    .as_ref()
+                    .map(|(s, _)| format!(" | {s}"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "[{state}] f={frame}/{fc} {:.2}x {}{note}",
+                    SPEEDS[speed_idx],
+                    mode_label(presenter.mode())
+                ))
+            } else {
+                None
+            };
+
+            presenter.present_with_hud(&curr, hud_str.as_deref())?;
+            std::mem::swap(&mut prev, &mut curr);
+            first = false;
+            dirty = false;
+
+            if !paused {
+                frame += 1;
+                if frame >= fc {
+                    if spec.render.looping || hot_reload {
+                        frame = 0;
+                    } else {
+                        break;
+                    }
+                }
+                pacer.pace();
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 fn run(cmd: Command) -> Result<()> {
@@ -287,67 +619,12 @@ fn run(cmd: Command) -> Result<()> {
             scene,
             mode,
             overrides,
-        } => {
-            let mut spec = load_scene_file(&scene)?;
-            spec.apply_overrides(&overrides)?;
-            let threads = resolve_thread_count(overrides.threads);
-            let accel = SceneAccel::compile(&spec);
-
-            let frame_count = spec.frame_count();
-            let frame_words = (spec.render.width as usize / 64) * (spec.render.height as usize);
-            let mut prev = vec![0u64; frame_words];
-            let mut curr = vec![0u64; frame_words];
-
-            install_panic_terminal_restore();
-            let _guard = TerminalGuard::enter()?;
-            let mut presenter = Presenter::new(spec.render.width, spec.render.height, mode);
-            let mut pacer = FramePacer::new(spec.render.fps);
-
-            let stop = Arc::new(AtomicBool::new(false));
-            if spec.render.looping {
-                spawn_quit_watcher(Arc::clone(&stop));
-            }
-
-            let mut frame = 0u32;
-            let mut first = true;
-            while !stop.load(Ordering::Relaxed) {
-                let has_prev = !first;
-                render_packed_frame_with(
-                    &spec,
-                    &accel,
-                    frame,
-                    threads,
-                    &prev,
-                    &mut curr,
-                    |s, tx, y0, rows, stride_words, tile_luma, p_band, c_band| {
-                        quantize_tile_swar(
-                            s,
-                            tx,
-                            y0,
-                            rows,
-                            stride_words,
-                            tile_luma,
-                            p_band,
-                            c_band,
-                            has_prev,
-                        );
-                    },
-                );
-                presenter.present(&curr)?;
-                std::mem::swap(&mut prev, &mut curr);
-                first = false;
-                frame += 1;
-                if frame >= frame_count {
-                    if spec.render.looping {
-                        frame = 0;
-                    } else {
-                        break;
-                    }
-                }
-                pacer.pace();
-            }
-            Ok(())
-        }
+        } => run_live_or_watch(scene, mode, overrides, false),
+        Command::Watch {
+            scene,
+            mode,
+            overrides,
+        } => run_live_or_watch(scene, mode, overrides, true),
         Command::Bake {
             scene,
             out,
@@ -388,29 +665,238 @@ fn run(cmd: Command) -> Result<()> {
 
             install_panic_terminal_restore();
             let _guard = TerminalGuard::enter()?;
+            let input_guard = RawInputGuard::enter();
+            let is_raw = input_guard.is_active();
+            let stop = Arc::new(AtomicBool::new(false));
+            let rx = spawn_input_listener(Arc::clone(&stop), is_raw);
+
             let mut presenter = Presenter::new(header.width, header.height, mode);
             let mut pacer = FramePacer::new(header.fps);
-
-            let stop = Arc::new(AtomicBool::new(false));
-            if looping {
-                spawn_quit_watcher(Arc::clone(&stop));
-            }
+            let mut speed_idx = 2usize;
+            let mut paused = false;
+            let mut cur_frame = 0u32;
+            let mut have_frame = false;
+            let mut hud_notice: Option<(String, Instant)> = None;
+            let mut step_target: Option<u32> = None;
 
             while !stop.load(Ordering::Relaxed) {
-                match reader.next_frame(&mut curr, &prev)? {
-                    Some(_) => {
-                        presenter.present(&curr)?;
-                        std::mem::swap(&mut prev, &mut curr);
-                        pacer.pace();
-                    }
-                    None => {
-                        if looping {
-                            reader.rewind()?;
-                        } else {
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        InputEvent::TogglePause => {
+                            paused = !paused;
+                            pacer.reset();
+                        }
+                        InputEvent::StepForward => {
+                            paused = true;
+                            let base = if have_frame { cur_frame } else { 0 };
+                            step_target = Some((base + 1) % header.frame_count);
+                        }
+                        InputEvent::StepBackward => {
+                            paused = true;
+                            let base = if have_frame { cur_frame } else { 0 };
+                            step_target =
+                                Some((base + header.frame_count - 1) % header.frame_count);
+                        }
+                        InputEvent::CycleMode => {
+                            presenter.cycle_mode();
+                            if have_frame {
+                                step_target = Some(cur_frame);
+                            }
+                        }
+                        InputEvent::SpeedDown => {
+                            if speed_idx > 0 {
+                                speed_idx -= 1;
+                                pacer.set_speed(SPEEDS[speed_idx]);
+                            }
+                        }
+                        InputEvent::SpeedUp => {
+                            if speed_idx + 1 < SPEEDS.len() {
+                                speed_idx += 1;
+                                pacer.set_speed(SPEEDS[speed_idx]);
+                            }
+                        }
+                        InputEvent::Snapshot => {
+                            if have_frame {
+                                let msg =
+                                    save_snapshot(cur_frame, header.width, header.height, &curr)?;
+                                hud_notice = Some((msg, Instant::now()));
+                            }
+                        }
+                        InputEvent::Quit => {
+                            stop.store(true, Ordering::Relaxed);
                             break;
                         }
                     }
                 }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                if let Some((_, ts)) = &hud_notice {
+                    if ts.elapsed() >= Duration::from_secs(2) {
+                        hud_notice = None;
+                    }
+                }
+
+                if let Some(tgt) = step_target.take() {
+                    reader.seek_frame(tgt, &mut curr, &mut prev)?;
+                    cur_frame = tgt;
+                    have_frame = true;
+                    let note = hud_notice
+                        .as_ref()
+                        .map(|(s, _)| format!(" | {s}"))
+                        .unwrap_or_default();
+                    let hud = format!(
+                        "[PAUSE] f={}/{} {:.2}x {}{note}",
+                        cur_frame,
+                        header.frame_count,
+                        SPEEDS[speed_idx],
+                        mode_label(presenter.mode())
+                    );
+                    presenter.present_with_hud(&curr, Some(&hud))?;
+                    prev.copy_from_slice(&curr);
+                } else if !paused {
+                    match reader.next_frame(&mut curr, &prev)? {
+                        Some(idx) => {
+                            cur_frame = idx;
+                            have_frame = true;
+                            let hud = if is_raw || hud_notice.is_some() {
+                                let note = hud_notice
+                                    .as_ref()
+                                    .map(|(s, _)| format!(" | {s}"))
+                                    .unwrap_or_default();
+                                Some(format!(
+                                    "[PLAY] f={}/{} {:.2}x {}{note}",
+                                    cur_frame,
+                                    header.frame_count,
+                                    SPEEDS[speed_idx],
+                                    mode_label(presenter.mode())
+                                ))
+                            } else {
+                                None
+                            };
+                            presenter.present_with_hud(&curr, hud.as_deref())?;
+                            std::mem::swap(&mut prev, &mut curr);
+                            pacer.pace();
+                        }
+                        None => {
+                            if looping {
+                                reader.rewind()?;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    if have_frame && hud_notice.is_some() {
+                        let note = hud_notice
+                            .as_ref()
+                            .map(|(s, _)| format!(" | {s}"))
+                            .unwrap_or_default();
+                        let hud = format!(
+                            "[PAUSE] f={}/{} {:.2}x {}{note}",
+                            cur_frame,
+                            header.frame_count,
+                            SPEEDS[speed_idx],
+                            mode_label(presenter.mode())
+                        );
+                        presenter.present_with_hud(&prev, Some(&hud))?;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        Command::Export {
+            input,
+            out,
+            scale,
+            loop_flag,
+            threads,
+        } => {
+            validate_output_path(&out)?;
+            let t0 = Instant::now();
+            if is_bvid_input(&input) {
+                let mut reader = BvidReader::open(&input)?;
+                let h = reader.header;
+                let looping = loop_flag || h.looping();
+                let words = h.frame_words();
+                let mut prev = vec![0u64; words];
+                let mut curr = vec![0u64; words];
+                let mut gif = GifWriter::create(&out, h.width, h.height, h.fps, scale, looping)?;
+                while reader.next_frame(&mut curr, &prev)?.is_some() {
+                    gif.write_frame(&curr, h.width, h.height)?;
+                    std::mem::swap(&mut prev, &mut curr);
+                }
+                gif.finish()?;
+                let size = fs::metadata(&out)?.len();
+                println!(
+                    "exported {} -> {} ({}x{}, {} frames, {} bytes in {:.2} ms)",
+                    input.display(),
+                    out.display(),
+                    h.width * scale,
+                    h.height * scale,
+                    h.frame_count,
+                    size,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            } else {
+                let spec = load_scene_file(&input)?;
+                let accel = SceneAccel::compile(&spec);
+                let workers = resolve_thread_count(threads);
+                let fc = spec.frame_count();
+                let words = (spec.render.width as usize / 64) * (spec.render.height as usize);
+                let mut prev = vec![0u64; words];
+                let mut curr = vec![0u64; words];
+                let looping = loop_flag || spec.render.looping;
+                let mut gif = GifWriter::create(
+                    &out,
+                    spec.render.width,
+                    spec.render.height,
+                    spec.render.fps,
+                    scale,
+                    looping,
+                )?;
+                for frame in 0..fc {
+                    let has_prev = frame > 0;
+                    render_packed_frame_with(
+                        &spec,
+                        &accel,
+                        frame,
+                        workers,
+                        &prev,
+                        &mut curr,
+                        |s, tx, y0, rows, stride_words, tile_luma, p_band, c_band| {
+                            quantize_tile_swar(
+                                s,
+                                tx,
+                                y0,
+                                rows,
+                                stride_words,
+                                tile_luma,
+                                p_band,
+                                c_band,
+                                has_prev,
+                            );
+                        },
+                    );
+                    gif.write_frame(&curr, spec.render.width, spec.render.height)?;
+                    std::mem::swap(&mut prev, &mut curr);
+                }
+                gif.finish()?;
+                let size = fs::metadata(&out)?.len();
+                println!(
+                    "exported {} -> {} ({}x{}, {} frames, {} bytes in {:.2} ms)",
+                    input.display(),
+                    out.display(),
+                    spec.render.width * scale,
+                    spec.render.height * scale,
+                    fc,
+                    size,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
             }
             Ok(())
         }
@@ -473,7 +959,6 @@ fn run(cmd: Command) -> Result<()> {
             let mut prev = vec![0u64; frame_words];
             let mut curr = vec![0u64; frame_words];
 
-            // Measure live render + quantize latency (without stdout blocking)
             let live_t0 = Instant::now();
             for frame in 0..sample_frames {
                 let has_prev = frame > 0;
@@ -503,7 +988,6 @@ fn run(cmd: Command) -> Result<()> {
             let live_us =
                 (live_t0.elapsed().as_secs_f64() * 1_000_000.0) / (sample_frames as f64);
 
-            // Determinism + full bake benchmark in a scoped temp directory
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -536,7 +1020,11 @@ fn run(cmd: Command) -> Result<()> {
                     "geometry:    {}x{} @ {} fps ({} frames)",
                     spec.render.width, spec.render.height, spec.render.fps, frame_count
                 );
-                println!("live_frame:  {:.1} us/frame ({:.1} fps)", live_us, 1_000_000.0 / live_us);
+                println!(
+                    "live_frame:  {:.1} us/frame ({:.1} fps)",
+                    live_us,
+                    1_000_000.0 / live_us
+                );
                 println!("bake_t1_ms:  {:.2} ms", t1_ms);
                 println!("bake_t4_ms:  {:.2} ms", t4_ms);
                 println!(
@@ -570,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_live_with_flags() {
+    fn parses_live_watch_and_export_flags() {
         let cmd = parse_args(args(&[
             "live",
             "scenes/forest.bscene",
@@ -591,6 +1079,35 @@ mod tests {
             cmd,
             Command::Live {
                 mode: PresentMode::Braille,
+                ..
+            }
+        ));
+
+        let watch = parse_args(args(&["watch", "scenes/forest.bscene", "--mode", "half"]))
+            .expect("parse watch");
+        assert!(matches!(
+            watch,
+            Command::Watch {
+                mode: PresentMode::Half,
+                ..
+            }
+        ));
+
+        let export = parse_args(args(&[
+            "export",
+            "scenes/loop_rain_4s.bscene",
+            "-o",
+            "out.gif",
+            "--scale",
+            "2",
+            "--loop",
+        ]))
+        .expect("parse export");
+        assert!(matches!(
+            export,
+            Command::Export {
+                scale: 2,
+                loop_flag: true,
                 ..
             }
         ));
@@ -624,7 +1141,39 @@ mod tests {
     #[test]
     fn rejects_missing_required_args() {
         assert!(parse_args(args(&["bake", "a.bscene"])).is_err());
+        assert!(parse_args(args(&["export", "a.bscene"])).is_err());
         assert!(parse_args(args(&["inspect", "a.bscene", "--frame", "0"])).is_err());
         assert!(parse_args(args(&["play", "a.bvid", "--mode", "bad"])).is_err());
+    }
+
+    #[test]
+    fn hot_reloader_keeps_previous_valid_scene_on_syntax_error_and_recovers() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("bitframe_hotreload_{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.bscene");
+
+        fs::write(&path, "render { width 64 height 32 fps 30 duration 2 }\n").unwrap();
+        let mut reloader = HotReloader::new(path.clone(), CliOverrides::default()).unwrap();
+        assert_eq!(reloader.active_spec.render.height, 32);
+        assert!(reloader.last_error.is_none());
+
+        // Write invalid scene -> keeps height=32, records concise error.
+        fs::write(&path, "render { width 64 height 999999 }\n").unwrap();
+        assert!(!reloader.poll_now());
+        assert_eq!(reloader.active_spec.render.height, 32);
+        assert!(reloader.last_error.is_some());
+
+        // Fix scene -> swaps smoothly and clears error.
+        fs::write(&path, "render { width 128 height 64 fps 30 duration 2 }\n").unwrap();
+        assert!(reloader.poll_now());
+        assert_eq!(reloader.active_spec.render.width, 128);
+        assert_eq!(reloader.active_spec.render.height, 64);
+        assert!(reloader.last_error.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

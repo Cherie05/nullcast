@@ -80,13 +80,19 @@ Build with the cgroup-capped low-RAM wrapper (or `CARGO_BUILD_JOBS=2`):
 ./target/release/bitframe live scenes/monolith_orbit_10s.bscene --mode braille --width 256 --height 144
 ```
 
-### Bake, Stream Playback & Diagnostics
+### Bake, Export GIF, Stream Playback & Diagnostics
 
 ```bash
+# Live hot-reload while editing a .bscene file
+./target/release/bitframe watch scenes/forest_short_film_20s.bscene --mode bin
+
+# Export a 1-bit animated GIF directly (zero external tools, O(1) RAM)
+./target/release/bitframe export scenes/loop_rain_4s.bscene -o rain.gif --scale 2 --loop
+
 # Bake to streaming .bvid
 ./target/release/bitframe bake scenes/forest_walk_30s.bscene -o forest.bvid
 
-# Stream playback from disk in O(1) memory
+# Stream playback from disk in O(1) memory (Space pause, ,/. step, m mode, [/] speed, s snapshot)
 ./target/release/bitframe play forest.bvid --mode bin --loop
 
 # Export diagnostic 1-bit .pbm passes (depth.pbm, luma.pbm, dither.pbm)
@@ -95,6 +101,8 @@ Build with the cgroup-capped low-RAM wrapper (or `CARGO_BUILD_JOBS=2`):
 # Measure live frame time, bake speed, compression, and -t 1 == -t 4 SHA-256 determinism
 ./target/release/bitframe bench scenes/forest_walk_30s.bscene
 ```
+
+See [COMMANDS.md](COMMANDS.md) for all flags, interactive key bindings, and multi-shot timeline syntax.
 
 ---
 
@@ -145,12 +153,14 @@ src/
   render.rs                # Work-stealing tile renderer, sphere tracer, camera rigs
   quantize.rs              # 64x64 blue-noise + Bayer LUTs, hysteresis, SWAR u64
   codec.rs                 # Streaming .bvid RLE/XOR codec, seek table, PBM, SHA-256
-  present.rs               # DEC Mode 2026 terminal presenter & dirty-row XOR diff
-scenes/                    # 4 canonical .bscene scenes
+  gif.rs                   # Pure-Rust streaming GIF89a + binary LZW exporter
+  present.rs               # DEC Mode 2026 presenter, dirty-row diff, raw TTY input
+scenes/                    # 5 canonical .bscene scenes (including multi-shot short film)
 tools/studio.html          # Zero-dependency offline .bscene visual editor
 install.sh / install.ps1   # SHA-256 verified prebuilt binary installers
 scripts/safe-cargo.sh      # Low-RAM cgroup-capped cargo wrapper
 LICENSE                    # MIT License
+COMMANDS.md                # Full CLI & multi-shot .bscene reference
 TESTING.md                 # 4-tier testing & visual defect catalogue
 bench.sh                   # Automated test, benchmark, RSS & determinism suite
 ```

@@ -2,8 +2,10 @@ use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::accel::SceneAccel;
-use crate::dsl::{BiomeKind, CameraPath, SceneSpec};
-use crate::math::{clamp_f32, loop_cos, loop_phase, loop_sin, CameraBasis, Vec3};
+use crate::dsl::{BiomeKind, CameraConfig, CameraPath, SceneSpec, TransitionKind};
+use crate::math::{
+    clamp_f32, lerp_f32, loop_cos, loop_phase, loop_sin, smoothstep, CameraBasis, Vec3,
+};
 use crate::sdf::{AnimTime, SdfHit};
 
 pub const TILE_W: usize = 64;
@@ -38,28 +40,28 @@ fn forest_path_x(z: f32) -> f32 {
     1.7 * (0.14 * z).sin() + 0.75 * (0.065 * z).cos()
 }
 
-/// Evaluate camera basis and animation time for `frame` deterministically.
-pub fn build_frame_context(spec: &SceneSpec, frame: u32) -> FrameEvalContext {
-    let frame_count = spec.frame_count();
-    let effective_frame = if spec.render.looping {
-        frame % frame_count
-    } else {
-        frame
-    };
-    let phase = loop_phase(effective_frame, frame_count);
-    let seconds = (effective_frame as f32) / (spec.render.fps as f32);
-    let anim = AnimTime {
-        phase,
-        seconds,
-        looping: spec.render.looping,
-    };
+#[derive(Debug, Clone, Copy)]
+pub enum FrameRenderPlan {
+    Single(FrameEvalContext),
+    Dissolve {
+        from: FrameEvalContext,
+        to: FrameEvalContext,
+        alpha: f32,
+    },
+}
 
-    let cam = &spec.camera;
+fn eval_camera_rig(
+    cam: &CameraConfig,
+    spec: &SceneSpec,
+    seconds: f32,
+    phase: f32,
+    duration_secs: f32,
+    looping: bool,
+) -> CameraBasis {
     let (origin, target) = match cam.path {
         CameraPath::Static => (cam.pos, cam.target),
         CameraPath::Walk => {
-            if spec.render.looping {
-                // Smooth periodic figure-8 / breathing walk around `cam.pos` when looped.
+            if looping {
                 let dx = cam.sway * 0.45 * loop_sin(phase, 1);
                 let dz = cam.speed * 0.35 * loop_cos(phase, 1);
                 let dy = cam.bob * loop_sin(phase, 2).abs();
@@ -87,8 +89,8 @@ pub fn build_frame_context(spec: &SceneSpec, frame: u32) -> FrameEvalContext {
                 } else {
                     cam.target.x
                 };
-                let look_y =
-                    (cam.target.y + (cam.pos.y - 1.6)).max(0.4) + 0.3 * cam.bob * (seconds * 2.6).cos();
+                let look_y = (cam.target.y + (cam.pos.y - 1.6)).max(0.4)
+                    + 0.3 * cam.bob * (seconds * 2.6).cos();
                 (origin, Vec3::new(look_x, look_y, look_z))
             }
         }
@@ -97,12 +99,12 @@ pub fn build_frame_context(spec: &SceneSpec, frame: u32) -> FrameEvalContext {
             let rel_z = cam.pos.z - cam.target.z;
             let base_r = cam.radius.max((rel_x * rel_x + rel_z * rel_z).sqrt()).max(1.0);
             let start_angle = rel_x.atan2(rel_z);
-            let angle = if spec.render.looping {
+            let angle = if looping {
                 start_angle + TAU * phase
             } else {
                 start_angle + cam.speed * 0.42 * seconds
             };
-            let bob_y = if spec.render.looping {
+            let bob_y = if looping {
                 cam.bob * loop_sin(phase, 2)
             } else {
                 cam.bob * (seconds * 1.8).sin()
@@ -116,20 +118,18 @@ pub fn build_frame_context(spec: &SceneSpec, frame: u32) -> FrameEvalContext {
         }
         CameraPath::Tunnel => {
             let cell = spec.biome.cell_size.max(2.0);
-            let z = if spec.render.looping {
-                let cells_per_loop = ((cam.speed * spec.render.duration) / cell)
-                    .round()
-                    .max(1.0);
+            let z = if looping {
+                let cells_per_loop = ((cam.speed * duration_secs) / cell).round().max(1.0);
                 cam.pos.z - phase * cells_per_loop * cell
             } else {
                 cam.pos.z - cam.speed * seconds
             };
-            let sway_x = if spec.render.looping {
+            let sway_x = if looping {
                 cam.sway * 0.25 * loop_sin(phase, 1)
             } else {
                 cam.sway * 0.25 * (seconds * 1.2).sin()
             };
-            let bob_y = if spec.render.looping {
+            let bob_y = if looping {
                 cam.bob * loop_cos(phase, 2)
             } else {
                 cam.bob * (seconds * 2.4).cos()
@@ -140,13 +140,39 @@ pub fn build_frame_context(spec: &SceneSpec, frame: u32) -> FrameEvalContext {
         }
     };
 
-    let camera = CameraBasis::from_look_at(
+    CameraBasis::from_look_at(
         origin,
         target,
         Vec3::Y,
         cam.fov,
         spec.render.width,
         spec.render.height,
+    )
+}
+
+/// Evaluate camera basis and animation time for `frame` deterministically.
+pub fn build_frame_context(spec: &SceneSpec, frame: u32) -> FrameEvalContext {
+    let frame_count = spec.frame_count();
+    let effective_frame = if spec.render.looping {
+        frame % frame_count
+    } else {
+        frame
+    };
+    let phase = loop_phase(effective_frame, frame_count);
+    let seconds = (effective_frame as f32) / (spec.render.fps as f32);
+    let anim = AnimTime {
+        phase,
+        seconds,
+        looping: spec.render.looping,
+    };
+
+    let camera = eval_camera_rig(
+        &spec.camera,
+        spec,
+        seconds,
+        phase,
+        spec.render.duration,
+        spec.render.looping,
     );
 
     FrameEvalContext {
@@ -155,6 +181,101 @@ pub fn build_frame_context(spec: &SceneSpec, frame: u32) -> FrameEvalContext {
         anim,
         camera,
     }
+}
+
+/// Resolve active shot (or deterministic dissolve transition between shots) for `frame`.
+pub fn build_frame_plan(spec: &SceneSpec, frame: u32) -> FrameRenderPlan {
+    if spec.shots.is_empty() {
+        return FrameRenderPlan::Single(build_frame_context(spec, frame));
+    }
+
+    let frame_count = spec.frame_count();
+    let fps = spec.render.fps as f64;
+    let effective_frame = if spec.render.looping {
+        frame % frame_count
+    } else {
+        frame.min(frame_count.saturating_sub(1))
+    };
+    let global_phase = loop_phase(effective_frame, frame_count);
+    let global_seconds = (effective_frame as f32) / (spec.render.fps as f32);
+    let anim = AnimTime {
+        phase: global_phase,
+        seconds: global_seconds,
+        looping: spec.render.looping,
+    };
+
+    let mut cum_sec = 0.0f64;
+    let mut prev_start_f = 0u32;
+    let mut start_f = 0u32;
+    let mut active_idx = spec.shots.len() - 1;
+
+    for (i, shot) in spec.shots.iter().enumerate() {
+        cum_sec += shot.duration as f64;
+        let end_f = if i + 1 == spec.shots.len() {
+            frame_count
+        } else {
+            ((cum_sec * fps).round() as u32).clamp(start_f, frame_count)
+        };
+        if effective_frame < end_f || i + 1 == spec.shots.len() {
+            active_idx = i;
+            break;
+        }
+        prev_start_f = start_f;
+        start_f = end_f;
+    }
+
+    let cur_shot = &spec.shots[active_idx];
+    let local_f = effective_frame.saturating_sub(start_f);
+    let local_sec = (local_f as f32) / (spec.render.fps as f32);
+    let shot_frames = ((cur_shot.duration as f64) * fps).round().max(1.0) as u32;
+    let local_phase = loop_phase(local_f, shot_frames);
+    let to_cam = eval_camera_rig(
+        &cur_shot.camera,
+        spec,
+        local_sec,
+        local_phase,
+        cur_shot.duration,
+        false,
+    );
+    let to_ctx = FrameEvalContext {
+        frame: effective_frame,
+        frame_count,
+        anim,
+        camera: to_cam,
+    };
+
+    if active_idx > 0 && cur_shot.transition == TransitionKind::Dissolve {
+        let trans_frames = ((cur_shot.transition_secs as f64) * fps).round() as u32;
+        if trans_frames > 0 && local_f < trans_frames {
+            let prev_shot = &spec.shots[active_idx - 1];
+            let prev_local_f = effective_frame.saturating_sub(prev_start_f);
+            let prev_sec = (prev_local_f as f32) / (spec.render.fps as f32);
+            let prev_total_f = ((prev_shot.duration as f64) * fps).round().max(1.0) as u32;
+            let prev_phase = loop_phase(prev_local_f, prev_total_f);
+            let from_cam = eval_camera_rig(
+                &prev_shot.camera,
+                spec,
+                prev_sec,
+                prev_phase,
+                prev_shot.duration,
+                false,
+            );
+            let from_ctx = FrameEvalContext {
+                frame: effective_frame,
+                frame_count,
+                anim,
+                camera: from_cam,
+            };
+            let alpha = smoothstep(0.0, 1.0, (local_f as f32 + 0.5) / (trans_frames as f32));
+            return FrameRenderPlan::Dissolve {
+                from: from_ctx,
+                to: to_ctx,
+                alpha,
+            };
+        }
+    }
+
+    FrameRenderPlan::Single(to_ctx)
 }
 
 /// Over-relaxed sphere tracing with safe step-back fallback and pixel-cone early exit.
@@ -376,6 +497,36 @@ pub fn render_tile_rows(
     }
 }
 
+/// Render a `64 x rows` strip for a `FrameRenderPlan` (blending luma during dissolves).
+#[allow(clippy::too_many_arguments)]
+pub fn render_plan_tile_rows(
+    spec: &SceneSpec,
+    accel: &SceneAccel,
+    plan: &FrameRenderPlan,
+    tx: usize,
+    y0: usize,
+    tile_rows: usize,
+    scratch: &mut TileScratch,
+    blend_scratch: &mut TileScratch,
+) {
+    match plan {
+        FrameRenderPlan::Single(ctx) => {
+            render_tile_rows(spec, accel, ctx, tx, y0, tile_rows, scratch);
+        }
+        FrameRenderPlan::Dissolve { from, to, alpha } => {
+            render_tile_rows(spec, accel, from, tx, y0, tile_rows, scratch);
+            render_tile_rows(spec, accel, to, tx, y0, tile_rows, blend_scratch);
+            let h = spec.render.height as usize;
+            let rows = tile_rows.min(h.saturating_sub(y0)).min(TILE_H);
+            let count = rows * TILE_W;
+            for i in 0..count {
+                scratch.luma[i] = lerp_f32(scratch.luma[i], blend_scratch.luma[i], *alpha);
+                scratch.depth[i] = lerp_f32(scratch.depth[i], blend_scratch.depth[i], *alpha);
+            }
+        }
+    }
+}
+
 /// Render a full `64 x 32` (or clipped bottom-edge) tile into `scratch`.
 #[inline]
 pub fn render_tile(
@@ -407,7 +558,7 @@ pub fn render_diagnostic_frame(
     let h = spec.render.height as usize;
     let tile_cols = w / TILE_W;
     let tile_rows = h.div_ceil(TILE_H);
-    let ctx = build_frame_context(spec, frame);
+    let plan = build_frame_plan(spec, frame);
 
     let mut luma_out = vec![0.0f32; w * h];
     let mut depth_out = vec![spec.render.max_dist; w * h];
@@ -415,11 +566,21 @@ pub fn render_diagnostic_frame(
     let workers = threads.max(1).min(tile_rows.max(1));
     if workers <= 1 {
         let mut scratch = TileScratch::default();
+        let mut blend_scratch = TileScratch::default();
         for ty in 0..tile_rows {
             let y0 = ty * TILE_H;
             let rows = (h - y0).min(TILE_H);
             for tx in 0..tile_cols {
-                render_tile(spec, accel, &ctx, tx, ty, &mut scratch);
+                render_plan_tile_rows(
+                    spec,
+                    accel,
+                    &plan,
+                    tx,
+                    y0,
+                    rows,
+                    &mut scratch,
+                    &mut blend_scratch,
+                );
                 let x0 = tx * TILE_W;
                 for ly in 0..rows {
                     let dst_off = (y0 + ly) * w + x0;
@@ -450,11 +611,21 @@ pub fn render_diagnostic_frame(
             for chunk in band_slices {
                 s.spawn(move || {
                     let mut scratch = TileScratch::default();
+                    let mut blend_scratch = TileScratch::default();
                     for (ty, l_band, d_band) in chunk.iter_mut() {
                         let y0 = *ty * TILE_H;
                         let rows = (h - y0).min(TILE_H);
                         for tx in 0..tile_cols {
-                            render_tile(spec, accel, &ctx, tx, *ty, &mut scratch);
+                            render_plan_tile_rows(
+                                spec,
+                                accel,
+                                &plan,
+                                tx,
+                                y0,
+                                rows,
+                                &mut scratch,
+                                &mut blend_scratch,
+                            );
                             let x0 = tx * TILE_W;
                             for ly in 0..rows {
                                 let dst_off = ly * w + x0;
@@ -492,11 +663,12 @@ pub fn render_packed_frame_with<F>(
     let stride_words = w / TILE_W;
     let tile_cols = stride_words;
     let tile_rows = h.div_ceil(TILE_H);
-    let ctx = build_frame_context(spec, frame);
+    let plan = build_frame_plan(spec, frame);
 
     let workers = threads.max(1);
     if workers <= 1 {
         let mut scratch = TileScratch::default();
+        let mut blend_scratch = TileScratch::default();
         for ty in 0..tile_rows {
             let y0 = ty * TILE_H;
             let rows = (h - y0).min(TILE_H);
@@ -506,7 +678,16 @@ pub fn render_packed_frame_with<F>(
             let curr_band = &mut curr_bits[band_word_start..band_word_end];
 
             for tx in 0..tile_cols {
-                render_tile_rows(spec, accel, &ctx, tx, y0, rows, &mut scratch);
+                render_plan_tile_rows(
+                    spec,
+                    accel,
+                    &plan,
+                    tx,
+                    y0,
+                    rows,
+                    &mut scratch,
+                    &mut blend_scratch,
+                );
                 quantize_tile(
                     spec,
                     tx,
@@ -541,6 +722,7 @@ pub fn render_packed_frame_with<F>(
         for _ in 0..eff_workers {
             handles.push(s.spawn(|| {
                 let mut scratch = TileScratch::default();
+                let mut blend_scratch = TileScratch::default();
                 let mut local_tiles = Vec::with_capacity(num_jobs.div_ceil(eff_workers) + 1);
                 let mut prev_tile = [0u64; TILE_H];
                 let mut curr_tile = [0u64; TILE_H];
@@ -555,7 +737,16 @@ pub fn render_packed_frame_with<F>(
                     let y0 = sy * strip_h;
                     let rows = (h - y0).min(strip_h);
 
-                    render_tile_rows(spec, accel, &ctx, tx, y0, rows, &mut scratch);
+                    render_plan_tile_rows(
+                        spec,
+                        accel,
+                        &plan,
+                        tx,
+                        y0,
+                        rows,
+                        &mut scratch,
+                        &mut blend_scratch,
+                    );
 
                     for ly in 0..rows {
                         prev_tile[ly] = prev_bits[(y0 + ly) * stride_words + tx];
@@ -655,5 +846,33 @@ mod tests {
             d1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             d4.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn multishot_timeline_dissolve_and_cut_alignment() {
+        let src = r#"
+            render { width 64 height 32 fps 10 }
+            biome { kind monolith seed 5 density 0.5 }
+            shot s1 { duration 1.0 camera static pos 0 2 6 target 0 1 0 transition cut }
+            shot s2 { duration 1.0 camera orbit pos 0 2 5 target 0 1 0 transition dissolve transition_secs 0.5 }
+        "#;
+        let spec = parse_scene(src).unwrap();
+        assert_eq!(spec.frame_count(), 20);
+        // Frame 9 is final frame of shot 1 (Single).
+        assert!(matches!(build_frame_plan(&spec, 9), FrameRenderPlan::Single(_)));
+        // Frames 10..14 are inside 0.5s (=5 frames @ 10fps) dissolve window.
+        assert!(matches!(
+            build_frame_plan(&spec, 10),
+            FrameRenderPlan::Dissolve { .. }
+        ));
+        assert!(matches!(
+            build_frame_plan(&spec, 14),
+            FrameRenderPlan::Dissolve { .. }
+        ));
+        // Frame 15 settles cleanly into Single shot 2.
+        assert!(matches!(
+            build_frame_plan(&spec, 15),
+            FrameRenderPlan::Single(_)
+        ));
     }
 }

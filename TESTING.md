@@ -3,7 +3,7 @@
 All builds and test runs follow the low-RAM workstation guardrails:
 
 ```bash
-CARGO_BUILD_JOBS=2 nice -n 10 cargo test -- --test-threads=2
+./scripts/safe-cargo.sh test -- --test-threads=2
 ```
 
 ---
@@ -27,6 +27,10 @@ CARGO_BUILD_JOBS=2 nice -n 10 cargo test -- --test-threads=2
 6. **Terminal Presenter Diffing & Framing (`src/present.rs`):**
    - Confirms DEC Mode 2026 (`\x1b[?2026h` ... `\x1b[?2026l`) wraps every update.
    - Verifies dirty-row XOR diffing reduces emitted stdout bytes by `>= 40%` on static-sky scenes across `bin`, `half`, and `braille` modes.
+7. **GIF89a LZW, Hot-Reload & Multi-Shot Timeline (`src/gif.rs`, `src/main.rs`, `src/dsl.rs`, `src/render.rs`):**
+   - Verifies `GIF89a` header, `NETSCAPE2.0` loop extension, 4096-code dictionary resets with lossless LZW decode round-trip, and `0x3B` trailer.
+   - Verifies `HotReloader` preserves the last valid scene on syntax/validation errors and recovers cleanly once fixed.
+   - Verifies multi-shot `cut` / `dissolve` boundary frame alignment and backward compatibility with all v0.1 `.bscene` files.
 
 ---
 

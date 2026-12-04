@@ -1,4 +1,7 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{PresentMode, Result};
@@ -7,6 +10,168 @@ const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
 const ALT_ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J";
 const ALT_EXIT: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+
+static SAVED_STTY: Mutex<Option<String>> = Mutex::new(None);
+
+/// Interactive keyboard actions for `live`, `play`, and `watch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    TogglePause,
+    StepForward,
+    StepBackward,
+    CycleMode,
+    SpeedDown,
+    SpeedUp,
+    Snapshot,
+    Quit,
+}
+
+/// Zero-unsafe RAII guard that configures `stty` raw/non-echo input on Unix TTYs
+/// and ALWAYS restores the exact saved `stty -g` state on exit or panic.
+pub struct RawInputGuard {
+    active: bool,
+}
+
+impl RawInputGuard {
+    pub fn enter() -> Self {
+        #[cfg(unix)]
+        {
+            if !io::stdin().is_terminal() {
+                return Self { active: false };
+            }
+            let saved = Command::new("stty")
+                .arg("-g")
+                .stdin(Stdio::inherit())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let Some(saved_state) = saved else {
+                return Self { active: false };
+            };
+
+            let ok = Command::new("stty")
+                .args(["-icanon", "-echo", "min", "0", "time", "0"])
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if ok {
+                if let Ok(mut slot) = SAVED_STTY.lock() {
+                    *slot = Some(saved_state);
+                }
+                return Self { active: true };
+            }
+        }
+        Self { active: false }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+pub fn restore_stty_if_saved() {
+    #[cfg(unix)]
+    if let Ok(mut slot) = SAVED_STTY.lock() {
+        if let Some(saved) = slot.take() {
+            let _ = Command::new("stty")
+                .arg(&saved)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Drop for RawInputGuard {
+    fn drop(&mut self) {
+        if self.active {
+            restore_stty_if_saved();
+            self.active = false;
+        }
+    }
+}
+
+/// Spawn a non-blocking stdin key decoder thread sending `InputEvent`s over an mpsc channel.
+pub fn spawn_input_listener(stop: Arc<AtomicBool>, is_raw_tty: bool) -> mpsc::Receiver<InputEvent> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("key-input".into())
+        .spawn(move || {
+            let mut stdin = io::stdin();
+            let mut buf = [0u8; 32];
+            while !stop.load(Ordering::Relaxed) {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        if !is_raw_tty {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Ok(n) => {
+                        let mut i = 0usize;
+                        while i < n {
+                            let b = buf[i];
+                            let ev = match b {
+                                b' ' => Some(InputEvent::TogglePause),
+                                b'.' => Some(InputEvent::StepForward),
+                                b',' => Some(InputEvent::StepBackward),
+                                b'm' | b'M' => Some(InputEvent::CycleMode),
+                                b'[' => Some(InputEvent::SpeedDown),
+                                b']' => Some(InputEvent::SpeedUp),
+                                b's' | b'S' => Some(InputEvent::Snapshot),
+                                b'q' | b'Q' | 0x03 => Some(InputEvent::Quit),
+                                0x1b => {
+                                    if i + 2 < n && buf[i + 1] == b'[' {
+                                        let code = buf[i + 2];
+                                        i += 2;
+                                        match code {
+                                            b'C' => Some(InputEvent::StepForward),
+                                            b'D' => Some(InputEvent::StepBackward),
+                                            _ => None,
+                                        }
+                                    } else if i + 1 == n && is_raw_tty {
+                                        // Brief check for split ESC [ C / ESC [ D sequence
+                                        std::thread::sleep(Duration::from_millis(8));
+                                        let mut seq = [0u8; 2];
+                                        match stdin.read(&mut seq) {
+                                            Ok(2) if seq[0] == b'[' => match seq[1] {
+                                                b'C' => Some(InputEvent::StepForward),
+                                                b'D' => Some(InputEvent::StepBackward),
+                                                _ => None,
+                                            },
+                                            Ok(1) if seq[0] == b'[' => None,
+                                            _ => Some(InputEvent::Quit),
+                                        }
+                                    } else {
+                                        Some(InputEvent::Quit)
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(ev) = ev {
+                                let is_quit = ev == InputEvent::Quit;
+                                if tx.send(ev).is_err() || is_quit {
+                                    return;
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    rx
+}
 
 /// RAII terminal guard: enters alternate screen + hides cursor on creation,
 /// and ALWAYS restores terminal state on normal exit or panic unwind.
@@ -39,20 +204,36 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Steady frame rate pacer using monotonic `Instant`.
+/// Steady frame rate pacer using monotonic `Instant` with runtime speed multiplier.
 pub struct FramePacer {
+    base_fps: u32,
+    speed: f64,
     frame_period: Duration,
     next_deadline: Instant,
 }
 
 impl FramePacer {
     pub fn new(fps: u32) -> Self {
-        let secs = 1.0 / (fps.max(1) as f64);
+        let base_fps = fps.max(1);
+        let secs = 1.0 / (base_fps as f64);
         let frame_period = Duration::from_secs_f64(secs);
         Self {
+            base_fps,
+            speed: 1.0,
             frame_period,
             next_deadline: Instant::now() + frame_period,
         }
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed.clamp(0.1, 8.0);
+        let effective_fps = (self.base_fps as f64) * self.speed;
+        self.frame_period = Duration::from_secs_f64(1.0 / effective_fps.max(0.25));
+        self.next_deadline = Instant::now() + self.frame_period;
+    }
+
+    pub fn reset(&mut self) {
+        self.next_deadline = Instant::now() + self.frame_period;
     }
 
     pub fn pace(&mut self) {
@@ -78,6 +259,8 @@ pub struct Presenter {
     prev_bits: Vec<u64>,
     out_buf: Vec<u8>,
     has_prev: bool,
+    clear_next: bool,
+    last_hud_len: usize,
 }
 
 impl Presenter {
@@ -96,6 +279,36 @@ impl Presenter {
             prev_bits: vec![0u64; frame_words],
             out_buf: Vec::with_capacity(cap),
             has_prev: false,
+            clear_next: false,
+            last_hud_len: 0,
+        }
+    }
+
+    pub fn mode(&self) -> PresentMode {
+        self.mode
+    }
+
+    pub fn cycle_mode(&mut self) -> PresentMode {
+        self.mode = match self.mode {
+            PresentMode::Bin => PresentMode::Braille,
+            PresentMode::Braille => PresentMode::Half,
+            PresentMode::Half => PresentMode::Bin,
+        };
+        self.has_prev = false;
+        self.clear_next = true;
+        self.mode
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width as usize;
+        let h = height as usize;
+        if w != self.width || h != self.height {
+            self.width = w;
+            self.height = h;
+            self.stride_words = w / 64;
+            self.prev_bits.resize(self.stride_words * h, 0);
+            self.has_prev = false;
+            self.clear_next = true;
         }
     }
 
@@ -125,9 +338,18 @@ impl Presenter {
     /// skipping unchanged terminal rows via XOR diffing, and update `prev_bits`.
     /// Returns the encoded byte slice without heap allocation.
     pub fn encode_frame(&mut self, curr: &[u64]) -> &[u8] {
+        self.encode_frame_with_hud(curr, None)
+    }
+
+    /// Encode frame plus optional bottom HUD line cleanly inside DEC Mode 2026 sync brackets.
+    pub fn encode_frame_with_hud(&mut self, curr: &[u64], hud: Option<&str>) -> &[u8] {
         debug_assert_eq!(curr.len(), self.prev_bits.len());
         self.out_buf.clear();
         self.out_buf.extend_from_slice(SYNC_BEGIN);
+        if self.clear_next {
+            self.out_buf.extend_from_slice(b"\x1b[2J");
+            self.clear_next = false;
+        }
 
         let group_h = match self.mode {
             PresentMode::Bin => 1usize,
@@ -153,6 +375,20 @@ impl Presenter {
                 PresentMode::Half => self.emit_half_row(curr, y0),
                 PresentMode::Braille => self.emit_braille_row(curr, y0),
             }
+        }
+
+        if let Some(text) = hud {
+            self.out_buf.extend_from_slice(b"\x1b[");
+            push_usize_ascii(&mut self.out_buf, term_rows + 1);
+            self.out_buf.extend_from_slice(b";1H\x1b[2K\x1b[90m");
+            self.out_buf.extend_from_slice(text.as_bytes());
+            self.out_buf.extend_from_slice(b"\x1b[0m");
+            self.last_hud_len = text.len();
+        } else if self.last_hud_len > 0 {
+            self.out_buf.extend_from_slice(b"\x1b[");
+            push_usize_ascii(&mut self.out_buf, term_rows + 1);
+            self.out_buf.extend_from_slice(b";1H\x1b[2K");
+            self.last_hud_len = 0;
         }
 
         if self.mode == PresentMode::Bin {
@@ -232,7 +468,11 @@ impl Presenter {
 
     /// Encode and write one synchronized frame atomically to stdout.
     pub fn present(&mut self, curr: &[u64]) -> Result<usize> {
-        let bytes = self.encode_frame(curr);
+        self.present_with_hud(curr, None)
+    }
+
+    pub fn present_with_hud(&mut self, curr: &[u64], hud: Option<&str>) -> Result<usize> {
+        let bytes = self.encode_frame_with_hud(curr, hud);
         let len = bytes.len();
         let mut out = io::stdout().lock();
         out.write_all(bytes)?;
