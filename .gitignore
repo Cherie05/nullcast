@@ -7,6 +7,7 @@
 *.pbm
 *.ppm
 *.tmp
+tools/nullcast.wasm
 tools/bitframe.wasm
 
 # OS / editor noise

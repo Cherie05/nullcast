@@ -2,11 +2,11 @@
 
 use std::sync::Mutex;
 
-use bitframe::accel::SceneAccel;
-use bitframe::color::Rgb;
-use bitframe::dsl::{parse_scene, PipelineKind, SceneSpec};
-use bitframe::layers::{render_color_frame, ColorRenderScratch};
-use bitframe::render::{render_temporal_frame, TemporalState, TILE_W};
+use nullcast::accel::SceneAccel;
+use nullcast::color::Rgb;
+use nullcast::dsl::{parse_scene, PipelineKind, SceneSpec};
+use nullcast::layers::{render_color_frame, ColorRenderScratch};
+use nullcast::render::{render_temporal_frame, TemporalState, TILE_W};
 
 const MAX_WASM_SCENE_BYTES: usize = 256 * 1024;
 
@@ -42,7 +42,7 @@ fn set_error(eng: &mut WasmEngine, msg: &str) {
 /// Reserve/resize the WASM input staging buffer and return its guest linear-memory pointer.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_alloc_input(len: u32) -> *mut u8 {
+pub extern "C" fn nc_alloc_input(len: u32) -> *mut u8 {
     let n = len as usize;
     if n == 0 || n > MAX_WASM_SCENE_BYTES {
         return std::ptr::null_mut();
@@ -53,11 +53,11 @@ pub extern "C" fn bf_alloc_input(len: u32) -> *mut u8 {
     })
 }
 
-/// Parse the `.bscene` UTF-8 text previously written into `bf_alloc_input(len)`.
-/// Returns `1` on success, `0` on parse/validation error (query `bf_last_error_ptr/len`).
+/// Parse the `.bscene` UTF-8 text previously written into `nc_alloc_input(len)`.
+/// Returns `1` on success, `0` on parse/validation error (query `nc_last_error_ptr/len`).
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_parse_scene(len: u32) -> i32 {
+pub extern "C" fn nc_parse_scene(len: u32) -> i32 {
     with_engine(|eng| {
         let n = len as usize;
         if n > eng.input_buf.len() || n > MAX_WASM_SCENE_BYTES {
@@ -180,21 +180,21 @@ fn render_loaded_rgba(eng: &mut WasmEngine, frame: u32) -> i32 {
 /// Returns `1` on success, `0` if no valid scene is loaded.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_render_frame(frame: u32) -> i32 {
+pub extern "C" fn nc_render_frame(frame: u32) -> i32 {
     with_engine(|eng| render_loaded_rgba(eng, frame))
 }
 
 /// Render frame `frame` into the truecolor/1-bit RGBA staging buffer (`w * h * 4` bytes).
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_render_rgba_frame(frame: u32) -> i32 {
+pub extern "C" fn nc_render_rgba_frame(frame: u32) -> i32 {
     with_engine(|eng| render_loaded_rgba(eng, frame))
 }
 
 /// Returns active pipeline kind: `0` for `1bit` (or unloaded), `1` for `color`.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_pipeline_kind() -> u32 {
+pub extern "C" fn nc_pipeline_kind() -> u32 {
     with_engine(|eng| match eng.scene.as_ref() {
         Some(s) if s.spec.render.pipeline == PipelineKind::Color => 1,
         _ => 0,
@@ -203,49 +203,49 @@ pub extern "C" fn bf_pipeline_kind() -> u32 {
 
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_width() -> u32 {
+pub extern "C" fn nc_width() -> u32 {
     with_engine(|eng| eng.scene.as_ref().map_or(0, |s| s.spec.render.width))
 }
 
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_height() -> u32 {
+pub extern "C" fn nc_height() -> u32 {
     with_engine(|eng| eng.scene.as_ref().map_or(0, |s| s.spec.render.height))
 }
 
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_fps() -> u32 {
+pub extern "C" fn nc_fps() -> u32 {
     with_engine(|eng| eng.scene.as_ref().map_or(0, |s| s.spec.render.fps))
 }
 
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_frame_count() -> u32 {
+pub extern "C" fn nc_frame_count() -> u32 {
     with_engine(|eng| eng.scene.as_ref().map_or(0, |s| s.spec.frame_count()))
 }
 
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_get_frame_ptr() -> *const u8 {
+pub extern "C" fn nc_get_frame_ptr() -> *const u8 {
     with_engine(|eng| eng.rgba_buf.as_ptr())
 }
 
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_get_frame_len() -> u32 {
+pub extern "C" fn nc_get_frame_len() -> u32 {
     with_engine(|eng| eng.rgba_buf.len() as u32)
 }
 
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_last_error_ptr() -> *const u8 {
+pub extern "C" fn nc_last_error_ptr() -> *const u8 {
     with_engine(|eng| eng.error_buf.as_ptr())
 }
 
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn bf_last_error_len() -> u32 {
+pub extern "C" fn nc_last_error_len() -> u32 {
     with_engine(|eng| eng.error_buf.len() as u32)
 }
 
@@ -253,7 +253,7 @@ pub extern "C" fn bf_last_error_len() -> u32 {
 mod tests {
     use super::*;
 
-    /// Serializes WASM ABI tests since `bf_*` FFI entrypoints share the process-global `ENGINE`.
+    /// Serializes WASM ABI tests since `nc_*` FFI entrypoints share the process-global `ENGINE`.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn lock_and_reset() -> std::sync::MutexGuard<'static, ()> {
@@ -268,15 +268,15 @@ mod tests {
             eng.input_buf.clear();
             eng.input_buf.extend_from_slice(bytes);
         });
-        bf_parse_scene(bytes.len() as u32)
+        nc_parse_scene(bytes.len() as u32)
     }
 
     #[test]
     fn wasm_abi_parses_renders_and_reports_errors() {
         let _guard = lock_and_reset();
-        assert_eq!(bf_alloc_input(0), std::ptr::null_mut());
+        assert_eq!(nc_alloc_input(0), std::ptr::null_mut());
         assert_eq!(load_test_scene("render { width 100 height 10 }"), 0);
-        assert!(bf_last_error_len() > 0);
+        assert!(nc_last_error_len() > 0);
 
         let valid = "\
 render { width 64 height 16 fps 30 duration 2 loop true }
@@ -284,15 +284,15 @@ camera { path static pos 0 1 4 target 0 1 0 fov 60 }
 sphere { pos 0 1 0 radius 0.9 }
 ";
         assert_eq!(load_test_scene(valid), 1);
-        assert_eq!(bf_last_error_len(), 0);
-        assert_eq!(bf_width(), 64);
-        assert_eq!(bf_height(), 16);
-        assert_eq!(bf_fps(), 30);
-        assert_eq!(bf_frame_count(), 60);
+        assert_eq!(nc_last_error_len(), 0);
+        assert_eq!(nc_width(), 64);
+        assert_eq!(nc_height(), 16);
+        assert_eq!(nc_fps(), 30);
+        assert_eq!(nc_frame_count(), 60);
 
-        assert_eq!(bf_render_frame(0), 1);
-        assert_eq!(bf_get_frame_len(), 64 * 16 * 4);
-        assert!(!bf_get_frame_ptr().is_null());
+        assert_eq!(nc_render_frame(0), 1);
+        assert_eq!(nc_get_frame_len(), 64 * 16 * 4);
+        assert!(!nc_get_frame_ptr().is_null());
 
         with_engine(|eng| {
             let has_dark = eng.rgba_buf.as_chunks::<4>().0.iter().any(|px| px[0] == 17);
@@ -304,7 +304,7 @@ sphere { pos 0 1 0 radius 0.9 }
     #[test]
     fn wasm_abi_renders_color_lakeside_and_waterfall_rgba_frames() {
         let _guard = lock_and_reset();
-        for preset in ["lakeside_seasons", "weather_waterfall"] {
+        for preset in ["lakeside_seasons", "weather_waterfall", "christmas_tree"] {
             let src = format!(
                 "\
 pipeline color
@@ -314,11 +314,11 @@ atmosphere {{ seed 2026 wind 0.6 }}
 "
             );
             assert_eq!(load_test_scene(&src), 1, "parse failed for {preset}");
-            assert_eq!(bf_pipeline_kind(), 1);
-            assert_eq!(bf_width(), 160);
-            assert_eq!(bf_height(), 90);
-            assert_eq!(bf_render_rgba_frame(12), 1);
-            assert_eq!(bf_get_frame_len(), 160 * 90 * 4);
+            assert_eq!(nc_pipeline_kind(), 1);
+            assert_eq!(nc_width(), 160);
+            assert_eq!(nc_height(), 90);
+            assert_eq!(nc_render_rgba_frame(12), 1);
+            assert_eq!(nc_get_frame_len(), 160 * 90 * 4);
             with_engine(|eng| {
                 let has_color = eng
                     .rgba_buf

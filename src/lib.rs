@@ -92,7 +92,7 @@ impl CodecVersion {
     }
 }
 
-/// Unified error type for `bitframe` without external dependencies.
+/// Unified error type for `nullcast` without external dependencies.
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),

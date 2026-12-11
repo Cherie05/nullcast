@@ -5,7 +5,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bitframe::codec::{
+use nullcast::codec::{
     decompress_rle, decompress_rle_bounded, inspect_bvid_file, inspect_bvid_stream, BvidHeader,
     BvidReader, BvidStreamReader, BvidWriter, BVIX_MAGIC, BVID_HEADER_SIZE, BVID_VERSION,
     BVID_VERSION_V2,
@@ -17,7 +17,7 @@ fn make_temp_path(label: &str) -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     std::env::temp_dir().join(format!(
-        "bitframe_harden_{label}_{}_{stamp}.bvid",
+        "nullcast_harden_{label}_{}_{stamp}.bvid",
         std::process::id()
     ))
 }
@@ -127,7 +127,7 @@ fn rejects_oversized_packets_delta_at_frame0_and_corrupt_v2_masks() {
     let frame_bytes = hdr.raw_frame_bytes();
     v1_hdr.push(0x03); // wait: use PACKET_I with RLE zero-runs
     let mut i_rle = Vec::new();
-    bitframe::codec::compress_rle(&vec![0u8; frame_bytes], &mut i_rle);
+    nullcast::codec::compress_rle(&vec![0u8; frame_bytes], &mut i_rle);
     v1_hdr.extend_from_slice(&(i_rle.len() as u32).to_le_bytes());
     v1_hdr.extend_from_slice(&i_rle);
     // Corrupt v2 packet on frame 1 in a v1 stream
@@ -143,7 +143,7 @@ fn rejects_oversized_packets_delta_at_frame0_and_corrupt_v2_masks() {
     v2_bad.extend_from_slice(&i_rle);
     // For 128x16: tiles_x=16, tiles_y=2 -> 32 tiles -> mask=4 bytes exact; claim 1 tile set but supply 0 tile bytes
     let mut bad_v2_payload = Vec::new();
-    bitframe::codec::compress_rle(&[0x01, 0x00, 0x00, 0x00], &mut bad_v2_payload);
+    nullcast::codec::compress_rle(&[0x01, 0x00, 0x00, 0x00], &mut bad_v2_payload);
     v2_bad.push(0x04);
     v2_bad.extend_from_slice(&(bad_v2_payload.len() as u32).to_le_bytes());
     v2_bad.extend_from_slice(&bad_v2_payload);

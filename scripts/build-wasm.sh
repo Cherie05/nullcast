@@ -11,8 +11,8 @@ fi
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-./scripts/safe-cargo.sh build -p bitframe-wasm --target wasm32-unknown-unknown --release
+./scripts/safe-cargo.sh build -p nullcast-wasm --target wasm32-unknown-unknown --release
 
-OUT_WASM="tools/bitframe.wasm"
-cp target/wasm32-unknown-unknown/release/bitframe_wasm.wasm "$OUT_WASM"
+OUT_WASM="tools/nullcast.wasm"
+cp target/wasm32-unknown-unknown/release/nullcast_wasm.wasm "$OUT_WASM"
 echo "Built $OUT_WASM ($(du -h "$OUT_WASM" | cut -f1))"

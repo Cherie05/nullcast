@@ -26,9 +26,10 @@ jobs:
         run: cargo build --release
       - name: Verify determinism and loop parity
         run: |
-          ./target/release/bitframe bench scenes/v0.5/lakeside_seasons_24s.bscene
-          ./target/release/bitframe bench scenes/v0.5/weather_waterfall_20s.bscene
-          ./target/release/bitframe bench archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene
-          ./target/release/bitframe bench archive/scenes/v0.4/citadel_short_film_12s.bscene
-          ./target/release/bitframe bench archive/scenes/v0.1/loop_tunnel_4s.bscene
-          ./target/release/bitframe bench archive/scenes/v0.1/monolith_orbit_10s.bscene
+          ./target/release/nullcast bench scenes/v0.5/lakeside_seasons_24s.bscene
+          ./target/release/nullcast bench scenes/v0.5/weather_waterfall_20s.bscene
+          ./target/release/nullcast bench scenes/v0.5/christmas_tree_12s.bscene
+          ./target/release/nullcast bench archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene
+          ./target/release/nullcast bench archive/scenes/v0.4/citadel_short_film_12s.bscene
+          ./target/release/nullcast bench archive/scenes/v0.1/loop_tunnel_4s.bscene
+          ./target/release/nullcast bench archive/scenes/v0.1/monolith_orbit_10s.bscene

@@ -3,11 +3,15 @@ members = [".", "wasm"]
 resolver = "2"
 
 [package]
-name = "bitframe"
-version = "0.5.0"
+name = "nullcast"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
-description = "Clean-room CPU-only 1-bit procedural SDF scene and streaming video engine"
+repository = "https://github.com/Cherie05/nullcast"
+readme = "README.md"
+keywords = ["ascii", "sdf", "terminal", "raymarching", "procedural"]
+categories = ["command-line-utilities", "graphics", "rendering"]
+description = "Zero-dependency, CPU-only 1-bit SDF & 24-bit truecolor terminal rendering engine in pure Rust"
 
 [dependencies]
 

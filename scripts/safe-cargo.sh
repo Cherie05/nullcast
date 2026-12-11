@@ -6,7 +6,7 @@ export RAYON_NUM_THREADS=2
 export RUSTFLAGS="${RUSTFLAGS:-} -C codegen-units=4"
 
 # Prevent concurrent cargo invocations from stacking RAM
-LOCK_FILE="${TMPDIR:-/tmp}/bitframe-cargo.lock"
+LOCK_FILE="${TMPDIR:-/tmp}/nullcast-cargo.lock"
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   echo "Another safe-cargo build is already running. Wait for it to finish." >&2

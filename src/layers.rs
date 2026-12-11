@@ -1,4 +1,4 @@
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 use crate::color::{
     fbm_2d, sample_ramp, season_weights, ColorFrame, ColorStop, MaterialTag, Rgb,
@@ -291,6 +291,700 @@ fn parallel_water_reflection(
             scope.spawn(move || process_strip(y_rel_start, rgb_chunk, tag_chunk));
         }
     });
+}
+
+fn tree_sway_cx(ny: f32, phase: f32, wind: f32) -> f32 {
+    let hf_tree = ((0.685 - ny) / 0.555).clamp(0.0, 1.0);
+    0.50 + wind * 0.0045 * (TAU * phase).sin() * hf_tree * hf_tree
+}
+
+#[inline]
+fn tree_tier_half_width(tier: usize, lt: f32) -> f32 {
+    let base = 0.044 + (tier as f32) * 0.036;
+    base * (0.28 + 0.72 * lt.max(0.0).powf(0.86))
+}
+
+#[inline]
+fn tree_envelope_hw(ny: f32) -> f32 {
+    let mut best = 0.012f32;
+    for tier in 0..6usize {
+        let t_top = 0.130 + (tier as f32) * 0.075;
+        let t_bot = 0.224 + (tier as f32) * 0.092;
+        if ny >= t_top && ny <= t_bot {
+            let lt = ((ny - t_top) / (t_bot - t_top)).clamp(0.0, 1.0);
+            best = best.max(tree_tier_half_width(tier, lt));
+        }
+    }
+    best
+}
+
+/// Exact distance from center `(dx, dy)` in isotropic screen units to a 5-pointed star boundary.
+/// Returns normalized radial ratio `< 1.0` inside the star (`outer_r` is outer tip radius).
+#[inline]
+fn star5_dist_ratio(dx: f32, dy: f32, outer_r: f32, inner_ratio: f32) -> f32 {
+    let r = (dx * dx + dy * dy).sqrt();
+    if r <= 1e-6 || outer_r <= 1e-6 {
+        return 0.0;
+    }
+    let sector = TAU / 5.0;
+    let half_s = sector * 0.5;
+    let mut a = dx.atan2(-dy).rem_euclid(sector);
+    if a > half_s {
+        a = sector - a;
+    }
+    // Line segment from outer vertex `(0, outer_r)` to valley `(inner_r * sin(half_s), inner_r * cos(half_s))`
+    let inner_r = outer_r * inner_ratio;
+    let vx = inner_r * half_s.sin();
+    let vy = inner_r * half_s.cos();
+    let ex = vx;
+    let ey = vy - outer_r;
+    // Ray direction from origin: `(sin(a), cos(a))`
+    let rx = a.sin();
+    let ry = a.cos();
+    let denom = rx * ey - ry * ex;
+    let bound_r = if denom.abs() > 1e-6 {
+        (-outer_r * ex / denom).max(inner_r * 0.5)
+    } else {
+        outer_r
+    };
+    r / bound_r
+}
+
+/// Paint a crisp radial ornament or flare dot scaled cleanly in visual coordinates.
+#[allow(clippy::too_many_arguments)]
+fn draw_visual_disc(
+    frame: &mut ColorFrame,
+    cx_n: f32,
+    cy_n: f32,
+    rad_v: f32,
+    visual_aspect: f32,
+    col: Rgb,
+    tag: Option<MaterialTag>,
+    additive: bool,
+) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let wf = w as f32;
+    let hf = h as f32;
+    let rx_cells = (rad_v / visual_aspect.max(0.25)) * wf;
+    let ry_cells = rad_v * hf;
+
+    let min_x = ((cx_n * wf - rx_cells - 1.0).floor() as isize).clamp(0, (w as isize) - 1);
+    let max_x = ((cx_n * wf + rx_cells + 1.0).ceil() as isize).clamp(0, (w as isize) - 1);
+    let min_y = ((cy_n * hf - ry_cells - 1.0).floor() as isize).clamp(0, (h as isize) - 1);
+    let max_y = ((cy_n * hf + ry_cells + 1.0).ceil() as isize).clamp(0, (h as isize) - 1);
+
+    for py in min_y..=max_y {
+        let ny = ((py as f32) + 0.5) / hf;
+        let dy = ny - cy_n;
+        for px in min_x..=max_x {
+            let nx = ((px as f32) + 0.5) / wf;
+            let dx = (nx - cx_n) * visual_aspect;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= rad_v {
+                let k = (1.0 - d / rad_v).clamp(0.0, 1.0);
+                if additive {
+                    let is_core = d < rad_v * 0.24;
+                    let w_k = if is_core { 1.35 } else { k * k * 0.42 };
+                    frame.add_cell(
+                        px as usize,
+                        py as usize,
+                        col.scale(w_k),
+                        if is_core { tag } else { None },
+                    );
+                } else {
+                    let alpha = smoothstep(rad_v, rad_v * 0.35, d);
+                    frame.blend_cell(
+                        px as usize,
+                        py as usize,
+                        col,
+                        alpha,
+                        tag.unwrap_or(MaterialTag::Solid),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Draw a shaded rectangular gift box with satin cross-ribbon in normalized screen coords.
+#[allow(clippy::too_many_arguments)]
+fn draw_gift_box(
+    frame: &mut ColorFrame,
+    cx_n: f32,
+    bottom_ny: f32,
+    width_n: f32,
+    height_n: f32,
+    box_col: Rgb,
+    ribbon_col: Rgb,
+    shadow_tint: Rgb,
+) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let wf = w as f32;
+    let hf = h as f32;
+    let x0_n = cx_n - width_n * 0.5;
+    let x1_n = cx_n + width_n * 0.5;
+    let y0_n = bottom_ny - height_n;
+
+    let min_x = ((x0_n * wf).floor() as isize).clamp(0, (w as isize) - 1);
+    let max_x = ((x1_n * wf).floor() as isize).clamp(0, (w as isize) - 1);
+    let min_y = ((y0_n * hf).floor() as isize).clamp(0, (h as isize) - 1);
+    let max_y = ((bottom_ny * hf).floor() as isize).clamp(0, (h as isize) - 1);
+
+    for py in min_y..=max_y {
+        let ny = ((py as f32) + 0.5) / hf;
+        let v = ((ny - y0_n) / height_n.max(1e-4)).clamp(0.0, 1.0);
+        for px in min_x..=max_x {
+            let nx = ((px as f32) + 0.5) / wf;
+            let u = ((nx - x0_n) / width_n.max(1e-4)).clamp(0.0, 1.0);
+            let is_v_rib = (u - 0.5).abs() < 0.14;
+            let is_h_rib = (v - 0.38).abs() < 0.13;
+            let is_lid = v < 0.22;
+            let shade = if is_lid {
+                1.08 - u * 0.18
+            } else {
+                0.70 + (1.0 - v) * 0.22 + (1.0 - u) * 0.15
+            };
+            let base = if is_v_rib || is_h_rib {
+                ribbon_col.scale(shade * 1.15)
+            } else {
+                box_col.scale(shade).lerp(shadow_tint, v * 0.18)
+            };
+            frame.set_cell(px as usize, py as usize, base, MaterialTag::Solid);
+        }
+    }
+
+    // Delicate ribbon loops & center knot above box lid
+    let bow_y = ((y0_n - height_n * 0.14) * hf).floor() as isize;
+    let cx_px = (cx_n * wf).round() as isize;
+    let bow_dx = ((width_n * 0.22 * wf).round() as isize).max(1);
+    for by in (bow_y.clamp(0, (h as isize) - 1))..=(min_y) {
+        for bx in (cx_px - bow_dx).max(0)..=(cx_px + bow_dx).min((w as isize) - 1) {
+            let rel = ((bx - cx_px).abs() as f32) / (bow_dx as f32);
+            if rel > 0.28 || by == min_y {
+                frame.set_cell(
+                    bx as usize,
+                    by as usize,
+                    ribbon_col.scale(1.22),
+                    MaterialTag::Solid,
+                );
+            }
+        }
+    }
+    // Crisp dark contact shadow right under gift box base on white snow
+    if (max_y + 1) < (h as isize) {
+        let sy = (max_y + 1) as usize;
+        for px in min_x..=max_x {
+            frame.blend_cell(px as usize, sy, shadow_tint.scale(0.35), 0.55, MaterialTag::Snow);
+        }
+    }
+}
+
+fn render_christmas_tree(
+    spec: &SceneSpec,
+    phase: f32,
+    threads: usize,
+    scratch: &mut ColorRenderScratch,
+) {
+    let w = spec.render.width as usize;
+    let h = spec.render.height as usize;
+    let wf = w as f32;
+    let hf = h as f32;
+    // Detect half-aspect monospace terminal grids (e.g., 160x45) vs square-pixel buffers (160x90, 1280x720).
+    let visual_aspect = if w > h.saturating_mul(2) {
+        (wf * 0.5) / hf.max(1.0)
+    } else {
+        wf / hf.max(1.0)
+    };
+    let water_level = spec.atmosphere.water_level.clamp(0.68, 0.85);
+    let water_y = ((hf * water_level).round() as usize).clamp(4, h.saturating_sub(4));
+    let seed = spec.atmosphere.seed ^ 0x1225;
+    let wind = spec.atmosphere.wind;
+    let snow_amt = spec.atmosphere.snow.max(0.25);
+
+    let sky_top = Rgb::new(0.010, 0.020, 0.058);
+    let sky_mid = Rgb::new(0.024, 0.058, 0.140);
+    let sky_horizon = Rgb::new(0.068, 0.155, 0.275);
+    let aurora_green = Rgb::new(0.06, 0.72, 0.48);
+    let aurora_violet = Rgb::new(0.26, 0.22, 0.68);
+    let star_ny = 0.112;
+    let star_pulse = 0.86 + 0.24 * (TAU * 2.0 * phase).sin();
+    let star_core_col = Rgb::new(2.20, 1.70, 0.52).scale(star_pulse);
+    let moon_nx = 0.16;
+    let moon_ny = 0.17;
+    let moon_core = Rgb::new(1.38, 1.56, 1.84);
+    let moon_halo = Rgb::new(0.22, 0.42, 0.72);
+
+    let needle_deep = Rgb::new(0.002, 0.018, 0.009);
+    let needle_mid = Rgb::new(0.014, 0.145, 0.052);
+    let needle_lit = Rgb::new(0.068, 0.30, 0.115);
+    let snow_bright = Rgb::new(0.62, 0.76, 0.94);
+    let snow_shadow = Rgb::new(0.14, 0.24, 0.40);
+
+    // Stage 1 (Parallel): Night sky, aurora curtains, moon, star topper silhouette, distant ridges, pine bough tiers, snow bank
+    let upper_len = water_y * w;
+    let (upper_rgb, _) = scratch.frame.rgb.split_at_mut(upper_len);
+    let (upper_tags, _) = scratch.frame.tags.split_at_mut(upper_len);
+    let workers = threads.clamp(1, water_y.max(1));
+    let chunk_rows = water_y.div_ceil(workers);
+    let aurora_wave = TAU * phase;
+
+    let sky_stops = [
+        ColorStop::new(0.0, sky_top),
+        ColorStop::new(0.55, sky_mid),
+        ColorStop::new(1.0, sky_horizon),
+    ];
+
+    let render_upper_strip = |y_start: usize, strip_rgb: &mut [[f32; 3]], strip_tags: &mut [u8]| {
+        let rows = strip_rgb.len() / w;
+        for ly in 0..rows {
+            let y = y_start + ly;
+            let ny = (y as f32 + 0.5) / hf;
+            let sky_t = (ny / water_level).clamp(0.0, 1.0);
+            let base_sky = sample_ramp(&sky_stops, sky_t);
+            let row_off = ly * w;
+
+            // Sway center for tree at this row
+            let tcx = tree_sway_cx(ny, phase, wind);
+
+            for x in 0..w {
+                let nx = (x as f32 + 0.5) / wf;
+                let mut col = base_sky;
+                let mut tag = MaterialTag::Sky;
+
+                // Northern aurora ribbons undulating gently across upper winter sky
+                if ny < 0.56 {
+                    let ribbon_y = 0.21
+                        + 0.06 * (nx * 4.2 + aurora_wave).sin()
+                        + 0.04 * (nx * 9.0 - aurora_wave).cos();
+                    let band = (-(ny - ribbon_y).abs() * 14.0).exp();
+                    let curtain = 0.5
+                        + 0.5
+                            * (nx * 20.0
+                                + 3.0 * fbm_2d(nx * 5.0, ny * 4.0, 2, seed ^ 0xA01)
+                                + aurora_wave)
+                                .sin();
+                    let height_fade = smoothstep(0.02, 0.16, ny) * (1.0 - smoothstep(0.32, 0.56, ny));
+                    let a_strength = band * (0.35 + 0.65 * curtain) * height_fade * 0.52;
+                    let a_col = aurora_green.lerp(aurora_violet, smoothstep(0.15, 0.42, ny));
+                    col = col + a_col.scale(a_strength);
+                    if a_strength > 0.16 && (x + y).is_multiple_of(2) {
+                        tag = MaterialTag::Water;
+                    }
+                }
+
+                // Crescent winter moon + soft cool halo on upper left
+                let mdx = (nx - moon_nx) * visual_aspect;
+                let mdy = ny - moon_ny;
+                let md = (mdx * mdx + mdy * mdy).sqrt();
+                col = col + moon_halo.scale((-md * 5.5).exp() * 0.55);
+                if md < 0.046 {
+                    let disc = 1.0 - smoothstep(0.032, 0.046, md);
+                    // Subtle shadowed upper-right circle creates crisp winter crescent
+                    let c_dx = mdx - 0.017;
+                    let c_dy = mdy + 0.008;
+                    let cd = (c_dx * c_dx + c_dy * c_dy).sqrt();
+                    let crescent = smoothstep(0.028, 0.040, cd);
+                    col = col.lerp(moon_core, disc * crescent * 0.94);
+                }
+
+                // Soft warm celestial glow halo behind hero tree & topper
+                let hdx = (nx - tcx) * visual_aspect;
+                let hdy = (ny - 0.42) * 0.82;
+                let hd = (hdx * hdx + hdy * hdy).sqrt();
+                col = col + Rgb::new(0.24, 0.16, 0.06).scale((-hd * 3.8).exp() * 0.45);
+
+                // Distant snowy alpine mountain silhouette (soft frost rim, zero hard stripe)
+                let far_y = 0.585
+                    - 0.105 * fbm_2d(nx * 3.4 + 0.9, 1.3, 3, seed ^ 0x110)
+                    - 0.075 * ((nx - 0.5).abs() * 1.35).min(1.0);
+                if ny >= far_y {
+                    let depth = ny - far_y;
+                    let shade = smoothstep(0.0, 0.14, depth);
+                    let frost_n = fbm_2d(nx * 14.0, ny * 18.0, 2, seed ^ 0x115);
+                    col = Rgb::new(0.038, 0.078, 0.145).lerp(Rgb::new(0.014, 0.030, 0.068), shade);
+                    let crest = (1.0 - smoothstep(0.0, 0.026, depth)) * smoothstep(0.35, 0.78, frost_n);
+                    if crest > 0.02 {
+                        col = col.lerp(Rgb::new(0.42, 0.58, 0.80), crest * 0.65);
+                        tag = MaterialTag::Snow;
+                    } else {
+                        tag = MaterialTag::Stone;
+                    }
+                }
+
+                // Flanking irregular dark evergreen treeline along left & right horizon (organic clusters, no outline rim)
+                if (nx - 0.5).abs() > 0.10 {
+                    let gx = nx * 28.0;
+                    let cell = gx.floor() as i32;
+                    let lx = (gx - (cell as f32)) - 0.5;
+                    let h_t = 0.022 + 0.058 * hash_to_unit_f32(hash2i(cell, 55, seed));
+                    let jx = 0.24 * hash_to_signed_f32(hash2i(cell, 56, seed));
+                    let half_c = 0.38 + 0.18 * hash_to_unit_f32(hash2i(cell, 57, seed));
+                    let tree_prof = (1.0 - ((lx - jx).abs() / half_c)).clamp(0.0, 1.0);
+                    let bough_n = fbm_2d(nx * 52.0, ny * 48.0, 3, seed ^ 0x224);
+                    let tier_notch = 0.78 + 0.22 * bough_n;
+                    let mid_pine_y = 0.675 - h_t * tree_prof.powf(0.75) * tier_notch;
+                    if ny >= mid_pine_y {
+                        col = Rgb::new(0.008, 0.022, 0.036).lerp(Rgb::new(0.014, 0.038, 0.054), bough_n * 0.5);
+                        tag = MaterialTag::Foliage;
+                    }
+                }
+
+                // Snowy foreground bank clearing (`ny` from `~0.665` down to `water_level`)
+                let bank_y = water_level - 0.082 - 0.016 * (nx * 8.0).sin();
+                if ny >= bank_y {
+                    let undulate = 0.5 + 0.5 * fbm_2d(nx * 10.0, ny * 18.0, 2, seed ^ 0x330);
+                    let warm_bounce = (-(nx - 0.5).abs() * 5.2).exp() * 0.58;
+                    let snow_base = snow_shadow.lerp(snow_bright, 0.38 + 0.52 * undulate);
+                    let mut bank_col = snow_base + Rgb::new(0.45, 0.28, 0.09).scale(warm_bounce);
+                    // Smooth dusk/ice taper cleanly toward frozen lake edge (eliminates hard shoreline bar)
+                    let edge_t = smoothstep(water_level - 0.028, water_level, ny);
+                    bank_col = bank_col.lerp(Rgb::new(0.035, 0.085, 0.175), edge_t * 0.90);
+                    col = bank_col;
+                    tag = if undulate > 0.72 && edge_t < 0.35 {
+                        MaterialTag::Snow
+                    } else {
+                        MaterialTag::Solid
+                    };
+                }
+
+                // Cedar tree trunk beneath lower pine bough (x centered at swaying tcx)
+                let trunk_hw = 0.022 + 0.010 * ((ny - 0.62) / 0.085).clamp(0.0, 1.0);
+                if (0.62..=0.705).contains(&ny) && (nx - tcx).abs() <= trunk_hw {
+                    let bark_u = (nx - tcx) / trunk_hw;
+                    let grain = fbm_2d(nx * 45.0, ny * 24.0, 2, seed ^ 0x440);
+                    let warm_rim = (1.0 - bark_u.abs()) * 0.5 + 0.5;
+                    col = Rgb::new(0.05, 0.028, 0.014)
+                        .lerp(Rgb::new(0.18, 0.10, 0.05), grain * warm_rim);
+                    tag = MaterialTag::Wood;
+                }
+
+                // Hero 6-tier architectural evergreen Christmas tree (`ny` in `0.130..=0.688`)
+                if (0.128..=0.688).contains(&ny) {
+                    let mut hit_tier: Option<(usize, f32, f32, f32)> = None;
+                    for tier in 0..6usize {
+                        let t_top = 0.130 + (tier as f32) * 0.075;
+                        let t_bot = 0.224 + (tier as f32) * 0.092;
+                        if ny < t_top || ny > t_bot {
+                            continue;
+                        }
+                        let lt = ((ny - t_top) / (t_bot - t_top)).clamp(0.0, 1.0);
+                        let dx = nx - tcx;
+                        let dx_abs = dx.abs();
+                        let max_hw = tree_tier_half_width(tier, lt);
+                        let needle_n = fbm_2d(nx * 34.0, ny * 34.0, 3, seed ^ 0x550);
+                        let edge_hw = max_hw * (0.93 + 0.14 * (needle_n - 0.5));
+                        if dx_abs <= edge_hw {
+                            let u = (dx_abs / edge_hw.max(1e-4)).clamp(0.0, 1.0);
+                            // Scalloped curved bough tips at bottom of each tier
+                            let bough_wave = (u * (4.0 + (tier as f32) * 0.7) * PI).cos().abs();
+                            let drop_cut = 1.0 - 0.11 * (1.0 - bough_wave) * (0.4 + 0.6 * needle_n);
+                            if lt <= drop_cut {
+                                hit_tier = Some((tier, lt, dx_abs / edge_hw.max(1e-4), needle_n));
+                            }
+                        }
+                    }
+
+                    if let Some((tier, lt, u, needle_n)) = hit_tier {
+                        let tier_shadow = smoothstep(0.0, 0.38, lt);
+                        let fine_n = fbm_2d(nx * 68.0, ny * 68.0, 2, seed ^ 0x557);
+                        let needle_tex =
+                            ((nx - tcx).abs() * 88.0 - ny * 46.0).sin() * 0.5 + 0.5;
+                        let light_radial = (-(u * u) * 1.8).exp();
+                        let side_moon = if nx < tcx { 0.22 * u } else { 0.0 };
+                        let mut p_col = needle_deep.lerp(
+                            needle_mid,
+                            (0.18 + 0.58 * tier_shadow + 0.24 * needle_n)
+                                * (0.50 + 0.30 * needle_tex + 0.20 * fine_n),
+                        );
+                        p_col = p_col.lerp(needle_lit, light_radial * 0.34 + side_moon);
+                        // Warm inner glow & golden tree core warmth
+                        p_col = p_col
+                            + Rgb::new(0.10, 0.055, 0.012)
+                                .scale(light_radial * (0.4 + 0.6 * (tier as f32 / 5.0)));
+
+                        // Frost & light snow clinging cleanly to upper/outer branch tips
+                        let is_snow_tip = u > 0.68 && lt > 0.55 && needle_n > 0.48;
+                        if is_snow_tip {
+                            let snow_k =
+                                smoothstep(0.68, 0.96, u) * smoothstep(0.48, 0.74, needle_n);
+                            p_col = p_col.lerp(snow_bright.scale(0.95), snow_k * 0.80);
+                            tag = if snow_k > 0.45 {
+                                MaterialTag::Snow
+                            } else {
+                                MaterialTag::Grass
+                            };
+                        } else {
+                            // Grass tag renders authentic conifer needles `/ \ | ;` in `--mode ascii-rgb`,
+                            // mixed with Foliage `* #` near warm core needles.
+                            tag = if light_radial > 0.52 || needle_tex > 0.65 {
+                                MaterialTag::Foliage
+                            } else {
+                                MaterialTag::Grass
+                            };
+                        }
+                        col = p_col;
+                    }
+                }
+
+                // Radiant 5-pointed star topper + smooth zero-cut halo + cross flare (`(s_cx, star_ny)`)
+                let s_cx = tree_sway_cx(star_ny, phase, wind);
+                let sdx = (nx - s_cx) * visual_aspect;
+                let sdy = ny - star_ny;
+                let star_d = (sdx * sdx + sdy * sdy).sqrt();
+                if star_d < 0.17 {
+                    let edge_fade = 1.0 - smoothstep(0.03, 0.17, star_d);
+                    let halo = (-star_d * 20.0).exp() * 0.78 * edge_fade * star_pulse;
+                    // Thin crisp cross + diagonal flare beams fading cleanly to 0
+                    let beam_h = (-sdy.abs() * 150.0).exp() * (-sdx.abs() * 20.0).exp();
+                    let beam_v = (-sdx.abs() * 150.0).exp() * (-sdy.abs() * 20.0).exp();
+                    let flare = (beam_h + beam_v) * 0.85 * edge_fade * star_pulse;
+                    col = col + Rgb::new(1.30, 0.90, 0.24).scale(halo + flare);
+
+                    let ratio = star5_dist_ratio(sdx, sdy, 0.036, 0.42);
+                    if ratio <= 1.05 {
+                        let edge = 1.0 - smoothstep(0.84, 1.05, ratio);
+                        let center = 1.0 - ratio.min(1.0);
+                        let s_col =
+                            star_core_col.lerp(Rgb::new(2.5, 2.35, 1.65), center * 0.75);
+                        col = col.lerp(s_col, edge);
+                        tag = MaterialTag::Firefly;
+                    }
+                }
+
+                strip_rgb[row_off + x] = col.to_arr();
+                strip_tags[row_off + x] = tag as u8;
+            }
+        }
+    };
+
+    if workers <= 1 {
+        render_upper_strip(0, upper_rgb, upper_tags);
+    } else {
+        let chunk_elems = chunk_rows * w;
+        std::thread::scope(|scope| {
+            for (ci, (rc, tc)) in upper_rgb
+                .chunks_mut(chunk_elems)
+                .zip(upper_tags.chunks_mut(chunk_elems))
+                .enumerate()
+            {
+                let y0 = ci * chunk_rows;
+                scope.spawn(move || render_upper_strip(y0, rc, tc));
+            }
+        });
+    }
+
+    // Stage 2 (Sequential Fixed-Order Rich Details): Sky stars, wrapped gifts, golden garlands, multi-color ornaments + radial lights
+    // 2a. Crisp twinkling stars in night sky (outside tree cone & above horizon)
+    for i in 0..56usize {
+        let h0 = hash2i(i as i32, 111, seed);
+        let h1 = hash2i(i as i32, 222, seed);
+        let sx = 0.03 + 0.94 * hash_to_unit_f32(h0);
+        let sy = 0.03 + (water_level - 0.22) * hash_to_unit_f32(h1);
+        // Keep stars cleanly in sky behind/away from pine tree body
+        let tree_env = 0.06 + ((sy - 0.13) / 0.55).clamp(0.0, 1.0) * 0.24;
+        if sy > 0.13 && (sx - 0.50).abs() < tree_env {
+            continue;
+        }
+        let freq = ((i % 3) + 1) as f32;
+        let pulse = 0.35 + 0.65 * ((TAU * freq * phase + (i as f32) * 1.1).sin() * 0.5 + 0.5);
+        let s_col = Rgb::new(0.85, 0.96, 1.25).lerp(Rgb::new(1.35, 1.18, 0.85), hash_to_unit_f32(h0 ^ h1));
+        draw_visual_disc(
+            &mut scratch.frame,
+            sx,
+            sy,
+            0.0042 + 0.0022 * pulse,
+            visual_aspect,
+            s_col.scale(pulse * 1.1),
+            Some(MaterialTag::Firefly),
+            true,
+        );
+    }
+
+    // 2b. Wrapped gift boxes nestled around the snowy base of the trunk
+    let gift_base_y = 0.715;
+    draw_gift_box(
+        &mut scratch.frame,
+        0.415,
+        gift_base_y,
+        0.044,
+        0.046,
+        Rgb::new(0.76, 0.11, 0.14),
+        Rgb::new(1.15, 0.86, 0.24),
+        snow_shadow,
+    );
+    draw_gift_box(
+        &mut scratch.frame,
+        0.456,
+        gift_base_y + 0.010,
+        0.034,
+        0.036,
+        Rgb::new(0.10, 0.26, 0.68),
+        Rgb::new(0.86, 0.92, 1.05),
+        snow_shadow,
+    );
+    draw_gift_box(
+        &mut scratch.frame,
+        0.548,
+        gift_base_y + 0.008,
+        0.046,
+        0.044,
+        Rgb::new(0.08, 0.50, 0.24),
+        Rgb::new(1.18, 0.88, 0.24),
+        snow_shadow,
+    );
+    draw_gift_box(
+        &mut scratch.frame,
+        0.588,
+        gift_base_y,
+        0.032,
+        0.034,
+        Rgb::new(0.95, 0.64, 0.16),
+        Rgb::new(0.85, 0.12, 0.18),
+        snow_shadow,
+    );
+
+    // 2c. 4 Graceful continuous gold-satin garlands curving strictly within the cone envelope
+    let stroke_scale = (hf / 90.0).clamp(0.48, 8.0);
+    let garland_steps = ((42.0 * stroke_scale).round() as usize).clamp(32, 260);
+    for g in 0..4usize {
+        let gf = g as f32;
+        let y_left = 0.225 + gf * 0.104;
+        let y_right = y_left + 0.044;
+        let hw_l = tree_envelope_hw(y_left) * 0.84;
+        let hw_r = tree_envelope_hw(y_right) * 0.86;
+        let cx_l = tree_sway_cx(y_left, phase, wind);
+        let cx_r = tree_sway_cx(y_right, phase, wind);
+        let cx_m = tree_sway_cx((y_left + y_right) * 0.5 + 0.032, phase, wind);
+
+        let (p0, p2) = if g % 2 == 0 {
+            ((cx_l - hw_l, y_left), (cx_r + hw_r, y_right))
+        } else {
+            ((cx_l + hw_l, y_left), (cx_r - hw_r, y_right))
+        };
+        let p1 = (cx_m, (y_left + y_right) * 0.5 + 0.040);
+        let g_pulse = 0.90 + 0.18 * (TAU * 2.0 * phase + gf * 1.3).sin();
+        draw_bezier_stroke(
+            &mut scratch.frame,
+            (p0.0 * wf, p0.1 * hf),
+            (p1.0 * wf, p1.1 * hf),
+            (p2.0 * wf, p2.1 * hf),
+            0.52 * stroke_scale,
+            0.60 * stroke_scale,
+            Rgb::new(0.85, 0.56, 0.14).scale(g_pulse),
+            Rgb::new(1.42, 1.06, 0.34).scale(g_pulse),
+            MaterialTag::Solid,
+            garland_steps,
+        );
+    }
+
+    // 2d. 54 Multi-colored twinkling ornaments & warm fairy bulbs casting additive radial glow
+    let bulb_palette = [
+        Rgb::new(2.05, 0.24, 0.20), // Ruby
+        Rgb::new(2.15, 1.48, 0.26), // Warm Gold
+        Rgb::new(0.32, 1.58, 2.15), // Ice Cyan
+        Rgb::new(0.30, 1.92, 0.62), // Emerald Glow
+        Rgb::new(1.92, 0.42, 1.15), // Holiday Magenta
+    ];
+    let bulb_count = 54usize;
+    for i in 0..bulb_count {
+        let f = (i as f32 + 0.5) / (bulb_count as f32);
+        let by = 0.175 + f.sqrt() * 0.485;
+        let hw = tree_envelope_hw(by) * 0.78;
+        let h0 = hash2i(i as i32, 409, seed);
+        let span = ((i as f32) * 2.39996).sin();
+        let bx = tree_sway_cx(by, phase, wind) + span * hw;
+        let base_col = bulb_palette[i % bulb_palette.len()];
+        let cycles = if i % 2 == 0 { 3.0 } else { 2.0 };
+        let twinkle =
+            0.48 + 0.58 * ((TAU * cycles * phase + hash_to_unit_f32(h0) * TAU).sin() * 0.5 + 0.5);
+
+        // Soft radial light spill onto neighboring pine needles
+        draw_visual_disc(
+            &mut scratch.frame,
+            bx,
+            by,
+            0.030,
+            visual_aspect,
+            base_col.scale(twinkle * 0.60),
+            None,
+            true,
+        );
+        // Crisp bright glowing bulb core + subtle white highlight speck
+        draw_visual_disc(
+            &mut scratch.frame,
+            bx,
+            by,
+            0.0082,
+            visual_aspect,
+            base_col.scale(twinkle * 1.45),
+            Some(MaterialTag::Firefly),
+            true,
+        );
+    }
+
+    // Stage 3 (Parallel): Planar mirror reflection on the frozen moonlit winter pond
+    parallel_water_reflection(
+        &mut scratch.frame,
+        water_y,
+        threads,
+        phase,
+        0.50,
+        Rgb::new(1.35, 1.05, 0.42),
+        Rgb::new(0.025, 0.080, 0.165),
+        0.52,
+    );
+    // Soften the bright horizon rows at water_y..water_y+3 so snowy shore meets dark ice reflection seamlessly
+    let ice_edge = Rgb::new(0.032, 0.082, 0.165);
+    for (row_off, alpha) in [(0usize, 0.88f32), (1, 0.72), (2, 0.42), (3, 0.18)] {
+        let ry = water_y + row_off;
+        if ry < h {
+            for x in 0..w {
+                scratch
+                    .frame
+                    .blend_cell(x, ry, ice_edge, alpha, MaterialTag::Water);
+            }
+        }
+    }
+
+    // Stage 4 (Sequential Phase-Looping Volumetric Snowfall)
+    let snow_count = ((150.0 * snow_amt) as usize).clamp(48, 280);
+    for i in 0..snow_count {
+        let h0 = hash2i(i as i32, 701, seed);
+        let h1 = hash2i(i as i32, 702, seed);
+        let t0 = hash_to_unit_f32(h0);
+        let speed_mul = if i % 5 == 0 { 2.0 } else { 1.0 };
+        let age = (phase * speed_mul - t0).rem_euclid(1.0);
+        let drift = wind * 0.10 * age + 0.016 * (TAU * phase + t0 * TAU).sin();
+        let sx = (hash_to_unit_f32(h1) + drift).rem_euclid(1.0);
+        let sy = age * 0.99;
+        let is_foreground = i % 5 == 0;
+        let rad = if is_foreground { 0.0058 } else { 0.0038 };
+        let brightness = if is_foreground { 1.25 } else { 0.92 };
+        draw_visual_disc(
+            &mut scratch.frame,
+            sx,
+            sy,
+            rad,
+            visual_aspect,
+            Rgb::new(1.08, 1.18, 1.32).scale(brightness),
+            Some(MaterialTag::Snow),
+            false,
+        );
+    }
+
+    // Stage 5: Scale-aware dual-radius Gaussian bloom & gentle arctic night haze
+    let scale_y = (hf / 90.0).clamp(0.5, 8.0);
+    let post = PostParams {
+        bloom_threshold: spec.atmosphere.bloom_threshold.min(0.66),
+        bloom_strength: spec.atmosphere.bloom_strength.max(0.95),
+        tight_radius: ((2.0 * scale_y).round() as usize).clamp(1, 14),
+        wide_radius: ((7.0 * scale_y).round() as usize).clamp(4, 38),
+        haze_strength: spec.atmosphere.haze_strength.clamp(0.0, 0.08),
+        haze_color: Rgb::new(0.025, 0.055, 0.12),
+    };
+    apply_bloom_and_haze(&mut scratch.frame, &mut scratch.post, &post);
 }
 
 fn render_lakeside_seasons(
@@ -923,6 +1617,7 @@ pub fn render_color_frame(
     match spec.scene_preset {
         ColorPreset::LakesideSeasons => render_lakeside_seasons(spec, phase, workers, scratch),
         ColorPreset::WeatherWaterfall => render_weather_waterfall(spec, phase, workers, scratch),
+        ColorPreset::ChristmasTree => render_christmas_tree(spec, phase, workers, scratch),
     }
 }
 
@@ -933,7 +1628,7 @@ mod tests {
 
     #[test]
     fn color_frames_are_bit_identical_between_t1_and_t4_for_both_presets() {
-        for preset in ["lakeside_seasons", "weather_waterfall"] {
+        for preset in ["lakeside_seasons", "weather_waterfall", "christmas_tree"] {
             let src = format!(
                 "pipeline color\nscene_preset {preset}\nrender {{ width 160 height 90 fps 30 duration 2.0 loop true }}\n"
             );

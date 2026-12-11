@@ -37,9 +37,9 @@ All builds and test runs follow the low-RAM workstation guardrails:
 8. **External Media Ingest, Pipe Streaming, Adversarial Codec Hardening & WASM Core (`src/ingest.rs`, `tests/codec_hardening.rs`, `wasm/src/lib.rs`):**
    - Verifies sorted `.pgm` (`P5`) / `.ppm` (`P6`) ingest, Netpbm single-byte whitespace preservation (`0x0A`/`0x20` first pixel safety), `--raw-gray` stream error handling, `--filter painterly` (`0.35 * curr + 0.65 * prev`) temporal trail + 256-color GIF export, and `bake -o - | inspect-bvid -` O(1)-RAM piping.
    - `tests/codec_hardening.rs`: feeds truncated headers, `u32::MAX` counts/payloads, overflow dimensions, corrupt v2 tile masks, corrupt RLE tags, malformed/non-monotonic `BVIX` seek entries (including delta pointers), and a 600-case deterministic byte-mutation corpus — verifying zero panics and bounded allocations.
-   - `wasm/` unit tests + `./scripts/build-wasm.sh`: verifies safe `bf_alloc_input` / `bf_parse_scene` / `bf_render_frame` / `bf_render_rgba_frame` ABI natively and in `wasm32-unknown-unknown` for both `1bit` and `color` scenes.
+   - `wasm/` unit tests + `./scripts/build-wasm.sh`: verifies safe `nc_alloc_input` / `nc_parse_scene` / `nc_render_frame` / `nc_render_rgba_frame` ABI natively and in `wasm32-unknown-unknown` for both `1bit` and `color` scenes.
 9. **Truecolor Atmospheric Pipeline, Blur/Bloom & 256-Color GIF (`src/color.rs`, `src/post.rs`, `src/layers.rs`, `src/present.rs`, `src/gif.rs`):**
-   - Verifies `fbm_2d` determinism, seasonal blending, planar water reflection symmetry, `NaN`-safe separable box blur + bloom headroom, `--mode ascii-rgb` escape coalescing & dirty cell-span diffing at `160×90`, `-t 1 == -t 4` bit-exact parity across `lakeside_seasons` & `weather_waterfall`, and 256-color LZW dictionary reset round-trips.
+   - Verifies `fbm_2d` determinism, seasonal blending, planar water reflection symmetry, `NaN`-safe separable box blur + bloom headroom, `--mode ascii-rgb` escape coalescing & dirty cell-span diffing at `160×90`, `-t 1 == -t 4` bit-exact parity across `lakeside_seasons`, `weather_waterfall`, & `christmas_tree`, and 256-color LZW dictionary reset round-trips.
 
 ---
 
@@ -48,15 +48,16 @@ All builds and test runs follow the low-RAM workstation guardrails:
 Baking or benchmarking any scene with `-t 1` and `-t 4` MUST emit identical SHA-256 digests:
 
 ```bash
-./target/release/bitframe bench scenes/v0.5/lakeside_seasons_24s.bscene
-./target/release/bitframe bench scenes/v0.5/weather_waterfall_20s.bscene
-./target/release/bitframe bench archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene
-./target/release/bitframe bench archive/scenes/v0.4/citadel_short_film_12s.bscene
-./target/release/bitframe bench archive/scenes/v0.4/kinetic_array_orbit_8s.bscene
-./target/release/bitframe bench archive/scenes/v0.1/forest_walk_30s.bscene
-./target/release/bitframe bench archive/scenes/v0.1/loop_rain_4s.bscene
-./target/release/bitframe bench archive/scenes/v0.1/loop_tunnel_4s.bscene
-./target/release/bitframe bench archive/scenes/v0.1/monolith_orbit_10s.bscene
+./target/release/nullcast bench scenes/v0.5/lakeside_seasons_24s.bscene
+./target/release/nullcast bench scenes/v0.5/weather_waterfall_20s.bscene
+./target/release/nullcast bench scenes/v0.5/christmas_tree_12s.bscene
+./target/release/nullcast bench archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene
+./target/release/nullcast bench archive/scenes/v0.4/citadel_short_film_12s.bscene
+./target/release/nullcast bench archive/scenes/v0.4/kinetic_array_orbit_8s.bscene
+./target/release/nullcast bench archive/scenes/v0.1/forest_walk_30s.bscene
+./target/release/nullcast bench archive/scenes/v0.1/loop_rain_4s.bscene
+./target/release/nullcast bench archive/scenes/v0.1/loop_tunnel_4s.bscene
+./target/release/nullcast bench archive/scenes/v0.1/monolith_orbit_10s.bscene
 ```
 
 Each run asserts `sha256(-t 1) == sha256(-t 4)` directly using the built-in FIPS 180-4 SHA-256 implementation.
@@ -67,18 +68,18 @@ Each run asserts `sha256(-t 1) == sha256(-t 4)` directly using the built-in FIPS
 
 * **Streaming Memory Ceiling (< 32 MB RSS):** `bake` and `play` keep only a 2-frame packed bitplane pair (`prev`, `curr: Vec<u64>`) and reusable tile/codec buffers. Verify via `/usr/bin/time -v`:
   ```bash
-  /usr/bin/time -v ./target/release/bitframe bake archive/scenes/v0.1/forest_walk_30s.bscene -o /tmp/forest.bvid
+  /usr/bin/time -v ./target/release/nullcast bake archive/scenes/v0.1/forest_walk_30s.bscene -o /tmp/forest.bvid
   ```
 * **Lossless 900-Frame Round-Trip & Seek Table:** `codec::tests::lossless_900_frame_codec_roundtrip_and_seek` verifies all 900 encoded frames (`I` every 60 frames + `P` XOR-delta + adaptive zero-skip RLE) decode bit-for-bit and random-access seek via the `BVIX` trailing seek table.
 
 ---
 
-## Tier 4 — Visual Defect Catalogue (`bitframe inspect`)
+## Tier 4 — Visual Defect Catalogue (`nullcast inspect`)
 
 Dump diagnostic `.pbm` (`P4` 1-bit) passes for any frame:
 
 ```bash
-./target/release/bitframe inspect archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene --frame 0 --out-dir /tmp/diag
+./target/release/nullcast inspect archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene --frame 0 --out-dir /tmp/diag
 ```
 
 Inspect the three generated passes (`depth.pbm`, `luma.pbm`, `dither.pbm`):

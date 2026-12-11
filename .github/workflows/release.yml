@@ -24,7 +24,7 @@ jobs:
             ext: ""
             archive: tar.gz
           - target: aarch64-apple-darwin
-            os: macos-26
+            os: macos-26-intel
             ext: ""
             archive: tar.gz
           - target: x86_64-apple-darwin
@@ -51,7 +51,7 @@ jobs:
         run: cargo test --workspace -- --test-threads=2
 
       - name: Build release binary
-        run: cargo build -p bitframe --release --target ${{ matrix.target }}
+        run: cargo build -p nullcast --release --target ${{ matrix.target }}
 
       - name: Package release archive
         shell: bash
@@ -61,10 +61,10 @@ jobs:
           if [[ "$TAG" == "main" ]]; then
             TAG="v$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
           fi
-          STAGE="bitframe-${TAG}-${{ matrix.target }}"
+          STAGE="nullcast-${TAG}-${{ matrix.target }}"
           mkdir -p "$STAGE" dist
-          cp "target/${{ matrix.target }}/release/bitframe${{ matrix.ext }}" "$STAGE/"
-          cp README.md LICENSE "$STAGE/"
+          cp "target/${{ matrix.target }}/release/nullcast${{ matrix.ext }}" "$STAGE/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md "$STAGE/"
           cp -r scenes "$STAGE/scenes"
           if [[ "${{ matrix.archive }}" == "tar.gz" ]]; then
             tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
@@ -93,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum bitframe-* > SHA256SUMS
+          sha256sum nullcast-* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish GitHub Release

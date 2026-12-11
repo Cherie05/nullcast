@@ -1,12 +1,12 @@
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:BITFRAME_REPO) { $env:BITFRAME_REPO } else { "Cherie05/nullcast" }
-$Version = if ($env:BITFRAME_VERSION) { $env:BITFRAME_VERSION } else { "latest" }
+$Repo = if ($env:NULLCAST_REPO) { $env:NULLCAST_REPO } else { "Cherie05/nullcast" }
+$Version = if ($env:NULLCAST_VERSION) { $env:NULLCAST_VERSION } else { "latest" }
 $Target = "x86_64-pc-windows-msvc"
-$InstallDir = if ($env:BITFRAME_INSTALL_DIR) { $env:BITFRAME_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "bitframe\bin" }
+$InstallDir = if ($env:NULLCAST_INSTALL_DIR) { $env:NULLCAST_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "nullcast\bin" }
 
 if ($Version -eq "latest") {
-    $Rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "bitframe-installer" }
+    $Rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "nullcast-installer" }
     $Tag = $Rel.tag_name
 } else {
     $Tag = $Version
@@ -16,9 +16,9 @@ if (-not $Tag) {
     throw "Could not resolve release tag from $Repo"
 }
 
-$Archive = "bitframe-$Tag-$Target.zip"
+$Archive = "nullcast-$Tag-$Target.zip"
 $DownloadBase = "https://github.com/$Repo/releases/download/$Tag"
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bitframe-" + [System.Guid]::NewGuid().ToString("N"))
+$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("nullcast-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
 try {
@@ -41,12 +41,12 @@ try {
 
     Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $ExeSrc = Join-Path $TmpDir "bitframe-$Tag-$Target\bitframe.exe"
-    Copy-Item -Path $ExeSrc -Destination (Join-Path $InstallDir "bitframe.exe") -Force
+    $ExeSrc = Join-Path $TmpDir "nullcast-$Tag-$Target\nullcast.exe"
+    Copy-Item -Path $ExeSrc -Destination (Join-Path $InstallDir "nullcast.exe") -Force
 
-    Write-Host "Installed bitframe ($Tag) to $InstallDir\bitframe.exe (SHA-256 verified)"
+    Write-Host "Installed nullcast ($Tag) to $InstallDir\nullcast.exe (SHA-256 verified)"
     if (-not (($env:PATH -split ";") -contains $InstallDir)) {
-        Write-Host "Add '$InstallDir' to your PATH to invoke 'bitframe' directly."
+        Write-Host "Add '$InstallDir' to your PATH to invoke 'nullcast' directly."
     }
 } finally {
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue

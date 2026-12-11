@@ -10,7 +10,7 @@ echo ""
 echo "=== 2. Building optimized release binary (jobs=2, thin LTO) ==="
 ./scripts/safe-cargo.sh build --release
 
-BIN="./target/release/bitframe"
+BIN="./target/release/nullcast"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -19,6 +19,7 @@ echo "=== 3. Benchmarking v0.5.0 (latest) & archived v0.1–v0.4 canonical scene
 for scene in \
     scenes/v0.5/lakeside_seasons_24s.bscene \
     scenes/v0.5/weather_waterfall_20s.bscene \
+    scenes/v0.5/christmas_tree_12s.bscene \
     archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene \
     archive/scenes/v0.4/citadel_short_film_12s.bscene \
     archive/scenes/v0.4/kinetic_array_orbit_8s.bscene \

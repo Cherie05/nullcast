@@ -1,12 +1,13 @@
 [package]
-name = "bitframe-wasm"
-version = "0.5.0"
+name = "nullcast-wasm"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
-description = "Zero-dependency WebAssembly core for bitframe offline browser Studio"
+repository = "https://github.com/Cherie05/nullcast"
+description = "Zero-dependency WebAssembly core for nullcast offline browser Studio"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-bitframe = { path = ".." }
+nullcast = { path = ".." }

@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "bitframe"
-version = "0.5.0"
+name = "nullcast"
+version = "0.6.0"
 
 [[package]]
-name = "bitframe-wasm"
-version = "0.5.0"
+name = "nullcast-wasm"
+version = "0.6.0"
 dependencies = [
- "bitframe",
+ "nullcast",
 ]

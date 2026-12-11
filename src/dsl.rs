@@ -94,6 +94,7 @@ pub enum ColorPreset {
     #[default]
     LakesideSeasons,
     WeatherWaterfall,
+    ChristmasTree,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1043,10 +1044,11 @@ fn parse_preset_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<ColorPreset> {
     match t.text.as_str() {
         "lakeside_seasons" | "lakeside" => Ok(ColorPreset::LakesideSeasons),
         "weather_waterfall" | "waterfall" => Ok(ColorPreset::WeatherWaterfall),
+        "christmas_tree" | "christmas" | "holiday_tree" => Ok(ColorPreset::ChristmasTree),
         other => Err(Error::Parse {
             line: t.line,
             message: format!(
-                "unknown scene_preset '{other}' (expected lakeside_seasons|weather_waterfall)"
+                "unknown scene_preset '{other}' (expected lakeside_seasons|weather_waterfall|christmas_tree)"
             ),
         }),
     }
@@ -1506,7 +1508,7 @@ mod tests {
         assert!(validate_output_path(Path::new("dir/../../escape.bvid")).is_err());
         assert!(validate_output_path(Path::new("")).is_err());
         assert!(validate_output_path(Path::new("out/render.bvid")).is_ok());
-        assert!(validate_output_path(Path::new("/tmp/bitframe_out/a.bvid")).is_ok());
+        assert!(validate_output_path(Path::new("/tmp/nullcast_out/a.bvid")).is_ok());
     }
 
     #[test]
@@ -1556,6 +1558,7 @@ mod tests {
             "archive/scenes/v0.4/kinetic_array_orbit_8s.bscene",
             "scenes/v0.5/lakeside_seasons_24s.bscene",
             "scenes/v0.5/weather_waterfall_20s.bscene",
+            "scenes/v0.5/christmas_tree_12s.bscene",
         ] {
             let spec = load_scene_file(Path::new(name)).expect(name);
             assert!(spec.frame_count() >= 1);

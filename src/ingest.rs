@@ -19,7 +19,7 @@ use crate::quantize::quantize_luma_into;
 use crate::render::TILE_W;
 use crate::{CodecVersion, Error, PresentMode, Result, SyncMode};
 
-/// Optional temporal/spatial filter applied during `bitframe ingest`.
+/// Optional temporal/spatial filter applied during `nullcast ingest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestFilter {
     None,
@@ -38,7 +38,7 @@ impl IngestFilter {
     }
 }
 
-/// Configuration for `bitframe ingest`.
+/// Configuration for `nullcast ingest`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IngestConfig {
     pub fps: u32,
@@ -842,7 +842,7 @@ pub fn ingest_stream_to_path_or_stdout<R: Read>(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        Some(std::env::temp_dir().join(format!("bitframe_ingest_{}_{stamp}.bvid", std::process::id())))
+        Some(std::env::temp_dir().join(format!("nullcast_ingest_{}_{stamp}.bvid", std::process::id())))
     } else {
         None
     };
@@ -1272,7 +1272,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("bitframe_ingest_dir_{stamp}"));
+        let dir = std::env::temp_dir().join(format!("nullcast_ingest_dir_{stamp}"));
         let in_dir = dir.join("frames");
         fs::create_dir_all(&in_dir).unwrap();
 
@@ -1344,7 +1344,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let out_bvid = std::env::temp_dir().join(format!("bitframe_ingest_trunc_{stamp}.bvid"));
+        let out_bvid = std::env::temp_dir().join(format!("nullcast_ingest_trunc_{stamp}.bvid"));
         let mut bytes = vec![128u8; 64 * 8];
         bytes.extend_from_slice(&[55u8; 10]); // partial 2nd frame
         let cfg = IngestConfig {
@@ -1398,7 +1398,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("bitframe_ingest_gif_{stamp}"));
+        let dir = std::env::temp_dir().join(format!("nullcast_ingest_gif_{stamp}"));
         let in_dir = dir.join("frames");
         fs::create_dir_all(&in_dir).unwrap();
 

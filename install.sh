@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-REPO="${BITFRAME_REPO:-Cherie05/nullcast}"
-VERSION="${BITFRAME_VERSION:-latest}"
-INSTALL_DIR="${BITFRAME_INSTALL_DIR:-$HOME/.local/bin}"
+REPO="${NULLCAST_REPO:-Cherie05/nullcast}"
+VERSION="${NULLCAST_VERSION:-latest}"
+INSTALL_DIR="${NULLCAST_INSTALL_DIR:-$HOME/.local/bin}"
 
 need_cmd() {
     command -v "$1" >/dev/null 2>&1 || {
@@ -56,7 +56,7 @@ else
     BASE_URL="https://github.com/$REPO/releases/download/$TAG"
 fi
 
-ARCHIVE="bitframe-${TAG}-${TARGET}.tar.gz"
+ARCHIVE="nullcast-${TAG}-${TARGET}.tar.gz"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -86,10 +86,10 @@ fi
 
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
-install -m 755 "$TMP_DIR/bitframe-${TAG}-${TARGET}/bitframe" "$INSTALL_DIR/bitframe"
+install -m 755 "$TMP_DIR/nullcast-${TAG}-${TARGET}/nullcast" "$INSTALL_DIR/nullcast"
 
-echo "Installed bitframe ($TAG) to $INSTALL_DIR/bitframe (SHA-256 verified)"
+echo "Installed nullcast ($TAG) to $INSTALL_DIR/nullcast (SHA-256 verified)"
 case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;
-    *) echo "Note: add '$INSTALL_DIR' to your PATH to run 'bitframe' directly." ;;
+    *) echo "Note: add '$INSTALL_DIR' to your PATH to run 'nullcast' directly." ;;
 esac

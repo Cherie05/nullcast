@@ -9,27 +9,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bitframe::accel::SceneAccel;
-use bitframe::codec::{
+use nullcast::accel::SceneAccel;
+use nullcast::codec::{
     bake_scene_to_bvid_with, bake_scene_to_writer_with, inspect_bvid_file, inspect_bvid_stream,
     pack_diagnostic_bayer, sha256_file, write_pbm_p4, BvidReader, BvidStreamReader, Sha256,
     BVID_MAGIC,
 };
-use bitframe::color::ColorFrame;
-use bitframe::dsl::{load_scene_file, validate_output_path, DitherKind, PipelineKind, SceneSpec};
-use bitframe::gif::{GifColorWriter, GifWriter};
-use bitframe::ingest::{
+use nullcast::color::ColorFrame;
+use nullcast::dsl::{load_scene_file, validate_output_path, DitherKind, PipelineKind, SceneSpec};
+use nullcast::gif::{GifColorWriter, GifWriter};
+use nullcast::ingest::{
     ingest_dir_to_path_or_stdout, ingest_stream_to_path_or_stdout, ingest_to_color_gif,
     ingest_to_live_color, IngestConfig, IngestFilter,
 };
-use bitframe::layers::{render_color_frame, ColorRenderScratch};
-use bitframe::present::{
+use nullcast::layers::{render_color_frame, ColorRenderScratch};
+use nullcast::present::{
     detect_sync_support, restore_stty_if_saved, spawn_input_listener, FramePacer, InputEvent,
     Presenter, RawInputGuard, TerminalGuard,
 };
-use bitframe::quantize::quantize_full_frame;
-use bitframe::render::{render_diagnostic_frame, render_temporal_frame, TemporalState};
-use bitframe::{
+use nullcast::quantize::quantize_full_frame;
+use nullcast::render::{render_diagnostic_frame, render_temporal_frame, TemporalState};
+use nullcast::{
     resolve_thread_count, CliOverrides, CodecVersion, Error, PresentMode, Result, SyncMode,
 };
 
@@ -93,18 +93,18 @@ enum Command {
 fn print_usage() {
     println!(
         "\
-bitframe - CPU-only 1-bit procedural SDF scene and streaming video engine
+nullcast - CPU-only 1-bit SDF & 24-bit truecolor terminal scene engine
 
 USAGE:
-    bitframe live <scene.bscene> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
-    bitframe watch <scene.bscene> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
-    bitframe bake <scene.bscene> -o <out.bvid|-> [--codec v2|v1] [--reproject on|off] [--threads|-t N] [--width W] [--height H] [--fps N]
-    bitframe play <in.bvid|-> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--loop]
-    bitframe ingest <frames_dir|-> [-o <out.bvid|out.gif|-> | --mode ascii-rgb|half|kitty] [--filter none|painterly] [--fps N] [--width W --height H] [--frames N] [--scale 1|2|3] [--sync auto|on|off] [--dither blue|bayer] [--codec v2|v1] [--hysteresis F] [--contrast F] [--raw-gray] [--loop]
-    bitframe export <in.bvid|scene.bscene> -o <out.gif> [--scale 1|2|3] [--loop] [--threads|-t N]
-    bitframe inspect <scene.bscene> --frame F --out-dir <dir>
-    bitframe inspect-bvid <in.bvid|->
-    bitframe bench <scene.bscene>
+    nullcast live <scene.bscene> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
+    nullcast watch <scene.bscene> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--reproject on|off] [--loop] [--threads|-t N] [--fps N] [--width W] [--height H]
+    nullcast bake <scene.bscene> -o <out.bvid|-> [--codec v2|v1] [--reproject on|off] [--threads|-t N] [--width W] [--height H] [--fps N]
+    nullcast play <in.bvid|-> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--loop]
+    nullcast ingest <frames_dir|-> [-o <out.bvid|out.gif|-> | --mode ascii-rgb|half|kitty] [--filter none|painterly] [--fps N] [--width W --height H] [--frames N] [--scale 1|2|3] [--sync auto|on|off] [--dither blue|bayer] [--codec v2|v1] [--hysteresis F] [--contrast F] [--raw-gray] [--loop]
+    nullcast export <in.bvid|scene.bscene> -o <out.gif|out.ppm|out.ansi|-> [--scale 1|2|3] [--loop] [--threads|-t N]
+    nullcast inspect <scene.bscene> --frame F --out-dir <dir>
+    nullcast inspect-bvid <in.bvid|->
+    nullcast bench <scene.bscene>
 "
     );
 }
@@ -871,6 +871,63 @@ fn run_live_or_watch(
     Ok(())
 }
 
+fn write_scaled_ppm_rgb<W: io::Write>(
+    writer: &mut W,
+    src_w: u32,
+    src_h: u32,
+    scale: u32,
+    rgb_u8: &[u8],
+    scaled_row_buf: &mut Vec<u8>,
+) -> Result<()> {
+    let w = src_w as usize;
+    let h = src_h as usize;
+    let s = scale as usize;
+    let out_w = w * s;
+    let out_h = h * s;
+    write!(writer, "P6\n{out_w} {out_h}\n255\n")?;
+    scaled_row_buf.resize(out_w * 3, 0);
+    for y in 0..h {
+        let src_row = &rgb_u8[y * w * 3..(y + 1) * w * 3];
+        if s == 1 {
+            writer.write_all(src_row)?;
+        } else {
+            for x in 0..w {
+                let px = &src_row[x * 3..x * 3 + 3];
+                let dst_base = x * s * 3;
+                for sx in 0..s {
+                    scaled_row_buf[dst_base + sx * 3..dst_base + sx * 3 + 3].copy_from_slice(px);
+                }
+            }
+            for _ in 0..s {
+                writer.write_all(scaled_row_buf)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fill_onebit_rgb_u8(bits: &[u64], width: u32, height: u32, out_rgb: &mut Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    let stride = w.div_ceil(64);
+    out_rgb.resize(w * h * 3, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let on = ((bits[y * stride + (x >> 6)] >> (63 - (x & 63))) & 1) != 0;
+            let off = (y * w + x) * 3;
+            if on {
+                out_rgb[off] = 245;
+                out_rgb[off + 1] = 245;
+                out_rgb[off + 2] = 242;
+            } else {
+                out_rgb[off] = 17;
+                out_rgb[off + 1] = 17;
+                out_rgb[off + 2] = 17;
+            }
+        }
+    }
+}
+
 fn run(cmd: Command) -> Result<()> {
     match cmd {
         Command::Help => {
@@ -1124,8 +1181,143 @@ fn run(cmd: Command) -> Result<()> {
             loop_flag,
             threads,
         } => {
-            validate_output_path(&out)?;
+            let to_stdout = out.as_os_str() == "-";
+            if !to_stdout {
+                validate_output_path(&out)?;
+            }
+            if !(1..=3).contains(&scale) {
+                return Err(Error::Cli(format!(
+                    "export --scale must be 1, 2, or 3 (got {scale})"
+                )));
+            }
+            let is_ppm = to_stdout
+                || out
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ppm"));
+            let is_ansi = out
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ansi"));
             let t0 = Instant::now();
+
+            if is_ppm || is_ansi {
+                let mut rgb_buf = Vec::new();
+                let mut scaled_row_buf = Vec::new();
+                let stdout = io::stdout();
+                let mut writer: Box<dyn io::Write> = if to_stdout {
+                    Box::new(io::BufWriter::with_capacity(256 * 1024, stdout.lock()))
+                } else {
+                    Box::new(io::BufWriter::with_capacity(256 * 1024, fs::File::create(&out)?))
+                };
+
+                let (out_w, out_h, fc) = if is_bvid_input(&input) {
+                    let mut reader = BvidReader::open(&input)?;
+                    let h = reader.header;
+                    let words = h.frame_words();
+                    let mut prev = vec![0u64; words];
+                    let mut curr = vec![0u64; words];
+                    let mut presenter = is_ansi.then(|| {
+                        Presenter::new_with_sync(h.width, h.height, PresentMode::Bin, true)
+                    });
+                    while reader.next_frame(&mut curr, &prev)?.is_some() {
+                        if let Some(p) = presenter.as_mut() {
+                            writer.write_all(p.encode_frame(&curr))?;
+                        } else {
+                            fill_onebit_rgb_u8(&curr, h.width, h.height, &mut rgb_buf);
+                            write_scaled_ppm_rgb(
+                                &mut writer,
+                                h.width,
+                                h.height,
+                                scale,
+                                &rgb_buf,
+                                &mut scaled_row_buf,
+                            )?;
+                        }
+                        std::mem::swap(&mut prev, &mut curr);
+                    }
+                    (h.width * scale, h.height * scale, h.frame_count)
+                } else {
+                    let spec = load_scene_file(&input)?;
+                    let workers = resolve_thread_count(threads);
+                    let fc = spec.frame_count();
+                    let w = spec.render.width;
+                    let h = spec.render.height;
+
+                    if spec.render.pipeline == PipelineKind::Color {
+                        let mut scratch = ColorRenderScratch::new(w, h);
+                        let mut presenter = is_ansi.then(|| {
+                            Presenter::new_with_sync(w, h, PresentMode::AsciiRgb, true)
+                        });
+                        rgb_buf.resize((w as usize) * (h as usize) * 3, 0);
+                        for frame in 0..fc {
+                            render_color_frame(&spec, frame, workers, &mut scratch);
+                            if let Some(p) = presenter.as_mut() {
+                                writer.write_all(p.encode_color_frame(&scratch.frame))?;
+                            } else {
+                                for (i, &px) in scratch.frame.rgb.iter().enumerate() {
+                                    let srgb = nullcast::color::Rgb::from_arr(px).to_srgb_u8();
+                                    rgb_buf[i * 3..i * 3 + 3].copy_from_slice(&srgb);
+                                }
+                                write_scaled_ppm_rgb(
+                                    &mut writer,
+                                    w,
+                                    h,
+                                    scale,
+                                    &rgb_buf,
+                                    &mut scaled_row_buf,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let accel = SceneAccel::compile(&spec);
+                        let mut temporal = TemporalState::new(w, h);
+                        let mut presenter = is_ansi.then(|| {
+                            Presenter::new_with_sync(w, h, PresentMode::Bin, true)
+                        });
+                        for frame in 0..fc {
+                            let cam =
+                                render_temporal_frame(&spec, &accel, frame, workers, &mut temporal);
+                            if let Some(p) = presenter.as_mut() {
+                                writer.write_all(p.encode_frame(&temporal.curr_bits))?;
+                            } else {
+                                fill_onebit_rgb_u8(&temporal.curr_bits, w, h, &mut rgb_buf);
+                                write_scaled_ppm_rgb(
+                                    &mut writer,
+                                    w,
+                                    h,
+                                    scale,
+                                    &rgb_buf,
+                                    &mut scaled_row_buf,
+                                )?;
+                            }
+                            temporal.advance(cam);
+                        }
+                    }
+                    (w * scale, h * scale, fc)
+                };
+                writer.flush()?;
+                let msg = format!(
+                    "exported {} -> {} ({}x{}, {} frames in {:.2} ms)",
+                    input.display(),
+                    if to_stdout {
+                        "stdout".to_string()
+                    } else {
+                        out.display().to_string()
+                    },
+                    out_w,
+                    out_h,
+                    fc,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                if to_stdout {
+                    eprintln!("{msg}");
+                } else {
+                    println!("{msg}");
+                }
+                return Ok(());
+            }
+
             if is_bvid_input(&input) {
                 let mut reader = BvidReader::open(&input)?;
                 let h = reader.header;
@@ -1465,7 +1657,7 @@ fn run(cmd: Command) -> Result<()> {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let tmp_dir = env::temp_dir().join(format!("bitframe_bench_{stamp}"));
+            let tmp_dir = env::temp_dir().join(format!("nullcast_bench_{stamp}"));
             fs::create_dir_all(&tmp_dir)?;
             let out_t1 = tmp_dir.join("t1.bvid");
             let out_t4 = tmp_dir.join("t4.bvid");
@@ -1838,7 +2030,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = env::temp_dir().join(format!("bitframe_hotreload_{stamp}"));
+        let dir = env::temp_dir().join(format!("nullcast_hotreload_{stamp}"));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scene.bscene");
 
