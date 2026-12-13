@@ -1,0 +1,24 @@
+{
+  "pack": "nullcast-starter",
+  "license": "MIT",
+  "assets": [
+    {
+      "id": "torii_shrine",
+      "kind": "stamp",
+      "tag": "wood",
+      "anchor": "bottom_center",
+      "tags": ["shrine", "temple", "japan", "gate", "red", "nature"],
+      "description": "Vermilion shrine gate with dark curved lintel (15x9)",
+      "file": "stamps/torii_shrine.stamp"
+    },
+    {
+      "id": "windmill",
+      "kind": "stamp",
+      "tag": "solid",
+      "anchor": "bottom_center",
+      "tags": ["building", "countryside", "farm", "wind", "cozy"],
+      "description": "Cozy timber windmill with warm lit window and sails (15x10)",
+      "file": "stamps/windmill.stamp"
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 use std::f32::consts::{PI, TAU};
 
-use crate::dsl::{BiomeConfig, BiomeKind, CsgOp, PrimitiveSpec, Shape};
+use crate::color::Rgb;
+use crate::dsl::{BiomeConfig, BiomeKind, CsgOp, PrimitiveSpec, Shape, SurfacePattern};
 use crate::math::{
     hash2i, hash_to_signed_f32, hash_to_unit_f32, smooth_max, smooth_min, splitmix64, Aabb, Vec3,
 };
@@ -19,6 +20,37 @@ impl SdfHit {
     };
 }
 
+/// Rich material payload evaluated on color-pipeline ray hits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorSdfHit {
+    pub dist: f32,
+    pub color: Rgb,
+    pub emissive: Rgb,
+    pub roughness: f32,
+    pub pattern: SurfacePattern,
+}
+
+impl ColorSdfHit {
+    pub const FAR: Self = Self {
+        dist: 1e6,
+        color: Rgb::WHITE,
+        emissive: Rgb::BLACK,
+        roughness: 0.45,
+        pattern: SurfacePattern::Solid,
+    };
+
+    #[inline]
+    pub fn from_prim(dist: f32, prim: &CompiledPrim) -> Self {
+        Self {
+            dist,
+            color: prim.color,
+            emissive: prim.emissive,
+            roughness: prim.roughness,
+            pattern: prim.pattern,
+        }
+    }
+}
+
 /// Precompiled primitive with precomputed Euler radians and inverse-normalized plane/shape data.
 #[derive(Debug, Clone, Copy)]
 pub struct CompiledPrim {
@@ -30,6 +62,10 @@ pub struct CompiledPrim {
     pub repeat: Vec3,
     pub has_repeat: bool,
     pub albedo: f32,
+    pub color: Rgb,
+    pub emissive: Rgb,
+    pub roughness: f32,
+    pub pattern: SurfacePattern,
 }
 
 impl CompiledPrim {
@@ -47,6 +83,10 @@ impl CompiledPrim {
             repeat: spec.repeat,
             has_repeat,
             albedo: spec.albedo,
+            color: spec.color,
+            emissive: spec.emissive,
+            roughness: spec.roughness,
+            pattern: spec.pattern,
         }
     }
 
@@ -261,6 +301,104 @@ pub fn apply_csg(acc: SdfHit, prim_dist: f32, prim_albedo: f32, op: CsgOp) -> Sd
                 albedo: acc.albedo,
             }
         }
+    }
+}
+
+/// Combine a full-color accumulated hit with a primitive hit & material using its CSG operator.
+#[inline]
+pub fn apply_csg_color(acc: ColorSdfHit, prim_dist: f32, prim: &CompiledPrim) -> ColorSdfHit {
+    match prim.op {
+        CsgOp::Union => {
+            if prim_dist < acc.dist {
+                ColorSdfHit::from_prim(prim_dist, prim)
+            } else {
+                acc
+            }
+        }
+        CsgOp::SmoothUnion(k) => {
+            let d = smooth_min(acc.dist, prim_dist, k);
+            let h = if k > 1e-6 {
+                (0.5 + 0.5 * (acc.dist - prim_dist) / k).clamp(0.0, 1.0)
+            } else if prim_dist < acc.dist {
+                1.0
+            } else {
+                0.0
+            };
+            ColorSdfHit {
+                dist: d,
+                color: acc.color.lerp(prim.color, h),
+                emissive: acc.emissive.lerp(prim.emissive, h),
+                roughness: acc.roughness + (prim.roughness - acc.roughness) * h,
+                pattern: if h >= 0.5 { prim.pattern } else { acc.pattern },
+            }
+        }
+        CsgOp::Subtract => {
+            let neg = -prim_dist;
+            if neg > acc.dist {
+                ColorSdfHit { dist: neg, ..acc }
+            } else {
+                acc
+            }
+        }
+        CsgOp::SmoothSubtract(k) => ColorSdfHit {
+            dist: smooth_max(acc.dist, -prim_dist, k),
+            ..acc
+        },
+    }
+}
+
+/// Map procedural biome distance & albedo into a rich color/emissive material palette.
+#[inline]
+pub fn color_hit_for_biome(kind: BiomeKind, hit: SdfHit) -> ColorSdfHit {
+    let (color, emissive, roughness, pattern) = match kind {
+        BiomeKind::None => (Rgb::splat(hit.albedo), Rgb::BLACK, 0.5, SurfacePattern::Solid),
+        BiomeKind::Forest => {
+            if hit.albedo < 0.42 {
+                (Rgb::new(0.18, 0.10, 0.05), Rgb::BLACK, 0.85, SurfacePattern::Fbm)
+            } else if hit.albedo < 0.70 {
+                (Rgb::new(0.07, 0.24, 0.07), Rgb::BLACK, 0.80, SurfacePattern::Fbm)
+            } else {
+                (Rgb::new(0.08, 0.36, 0.14), Rgb::BLACK, 0.65, SurfacePattern::Fbm)
+            }
+        }
+        BiomeKind::Tunnel => {
+            if hit.albedo > 0.80 {
+                (
+                    Rgb::new(0.25, 0.85, 1.0),
+                    Rgb::new(0.12, 0.65, 1.05),
+                    0.22,
+                    SurfacePattern::Grid,
+                )
+            } else {
+                (Rgb::new(0.16, 0.20, 0.28), Rgb::BLACK, 0.55, SurfacePattern::Grid)
+            }
+        }
+        BiomeKind::Rain => {
+            if hit.albedo > 0.80 {
+                (
+                    Rgb::new(0.62, 0.82, 1.05),
+                    Rgb::new(0.10, 0.22, 0.45),
+                    0.15,
+                    SurfacePattern::Solid,
+                )
+            } else {
+                (Rgb::new(0.06, 0.09, 0.14), Rgb::BLACK, 0.18, SurfacePattern::Solid)
+            }
+        }
+        BiomeKind::Monolith => {
+            if hit.albedo > 0.72 {
+                (Rgb::new(0.20, 0.22, 0.30), Rgb::BLACK, 0.30, SurfacePattern::Fbm)
+            } else {
+                (Rgb::new(0.56, 0.40, 0.22), Rgb::BLACK, 0.82, SurfacePattern::Fbm)
+            }
+        }
+    };
+    ColorSdfHit {
+        dist: hit.dist,
+        color,
+        emissive,
+        roughness,
+        pattern,
     }
 }
 

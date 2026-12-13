@@ -1062,7 +1062,7 @@ fn push_usize_ascii(buf: &mut Vec<u8>, mut v: usize) {
     }
 }
 
-fn encode_base64(src: &[u8], dst: &mut Vec<u8>) {
+pub fn encode_base64(src: &[u8], dst: &mut Vec<u8>) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     dst.clear();
     dst.reserve(src.len().div_ceil(3) * 4);

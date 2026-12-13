@@ -2,27 +2,22 @@
 
 **A clean-room, CPU-only 1-bit (`0`/`1`) SDF & 24-bit truecolor atmospheric procedural engine** written in pure Rust (`std` only, zero external crates, `#![forbid(unsafe_code)]`).
 
-`nullcast` raymarches analytic signed distance fields into 1-bit packed `u64` bitplanes (`v0.1`–`v0.4`) and renders layered procedural scenes with separable bloom, atmospheric haze, planar water reflections, and truecolor semantic ASCII (`v0.5`–`v0.6`) — streaming live to your terminal, exporting built-in 2-color/256-color GIFs, or running offline in your browser via WebAssembly while staying under **5 MB of runtime RAM**.
+`nullcast` raymarches analytic signed distance fields into 1-bit packed `u64` bitplanes (`v0.1`–`v0.4`), renders layered truecolor atmospheric scenes with separable bloom, haze, and planar reflections (`v0.5`–`v0.6`), and composes full-color 3D SDFs, composable 2D pixel layers, built-in/external stamps (`AssetBank`), lossless `.png` stills, Gemini `.bscene` prompting, and optional MCP (`v0.7`–`v0.8`) — streaming live to your terminal, exporting built-in PNG/256-color GIFs, or running offline in your browser via WebAssembly while staying around **5 MB of runtime RAM** (`160×90`).
 
 ---
 
-## Live Output Gallery — Engine v0.6.0 (`christmas_tree` & `v0.5.0` Color Scenes)
+## Live Output Gallery — Engine v0.8.0 (Asset Bank, Color 3D & Pixel Layers)
 
-Rendered directly by **`nullcast`** (`pipeline color`, pure CPU Rust with dual-radius bloom & planar mirror reflections; **4.5–5.0 MB peak RSS** at `160×90`):
+Rendered 100% offline on CPU by **`nullcast`** (`v0.8.0`) using built-in `assets.rs` + `assets_bank/` pixel stamps, composable 2D layers, color 3D SDFs, dual-radius bloom, and zero-dependency GIF89a / PNG exporters:
 
-| Terminal `--mode ascii-rgb` ↔ `1280×720` CPU Bloom | Native `1280×720` Procedural Holiday Showcase |
-| :---: | :---: |
-| ![nullcast christmas tree split ascii-rgb vs 720p bloom](assets/christmas/christmas_tree_split_hero.png) | ![nullcast christmas tree 12s winter aurora loop](assets/christmas/christmas_tree.gif) |
-| **Seasonal Night Aurora & Christmas Tree (12s loop)**<br>Left: genuine `--mode ascii-rgb` (`*`, `+`, `/`, `\`, `~`, `o`); Right: native `1280×720` HDR bloom. Includes `1280×720` H.264 showcase videos ([HD](assets/christmas/christmas_tree_hd.mp4), [ASCII-RGB](assets/christmas/christmas_tree_ascii_hd.mp4), [Split](assets/christmas/christmas_tree_showcase.mp4)) & [ASCII GIF](assets/christmas/christmas_tree_ascii.gif). | **Northern Lights, Tree Topper & Frozen Pond (12s)**<br>`268.8 fps` at `160×90` (`3.72 ms/f`), 6-tier conifer boughs, Bezier tinsel ribbons, 54 additive ornaments, wrapped gifts, phase snow, and planar reflection. |
-| **`nullcast live scenes/v0.5/christmas_tree_12s.bscene --mode ascii-rgb`** | **`nullcast export scenes/v0.5/christmas_tree_12s.bscene --scale 2 --loop -o tree.gif`** |
+| Cyberpunk Alley (`v0.7/cyberpunk_alley_4s.bscene`) | Cozy Village (`v0.7/cozy_village_6s.bscene`) | Neon 3D Orbit (`v0.7/neon_3d_orbit_6s.bscene`) |
+| :---: | :---: | :---: |
+| ![Cyberpunk Alley](assets/v0.8/cyberpunk_alley.gif) | ![Cozy Village](assets/v0.8/cozy_village.gif) | ![Neon 3D Orbit](assets/v0.8/neon_3d_orbit.gif) |
+| **357.2 fps** (`160×90`, **5.3 MB RSS**) · [`320×180` GIF](assets/v0.8/cyberpunk_alley.gif) · [`640×360` PNG](assets/v0.8/cyberpunk_alley.png) | **278.9 fps** (`160×90`, `720p` PNG in `179 ms`) · [`320×180` GIF](assets/v0.8/cozy_village.gif) · [`640×360` PNG](assets/v0.8/cozy_village.png) | **80.0 fps** (`160×90`, color 3D SDF + glow) · [`320×180` GIF](assets/v0.8/neon_3d_orbit.gif) · [`640×360` PNG](assets/v0.8/neon_3d_orbit.png) |
 
-| `scenes/v0.5/lakeside_seasons_24s.bscene` | `scenes/v0.5/weather_waterfall_20s.bscene` |
-| :---: | :---: |
-| ![Four-season willow lakeside 24s loop](assets/v0.5/lakeside_seasons.gif) | ![Moonlit canyon waterfall and fireflies 20s loop](assets/v0.5/weather_waterfall.gif) |
-| **Four-Season Willow Lakeside (24s seamless loop)**<br>`307.8 fps` (`3.25 ms/f`), `fbm_2d` foliage + Bezier willow strands & pendulum swing, planar mirror ripple water reflection, phase-looping leaves/snow/fireflies, dual-radius bloom & haze across Spring → Summer → Autumn → Winter. | **Moonlit Canyon Waterfall & Fireflies (20s seamless loop)**<br>`473.2 fps` (`2.11 ms/f`), glowing canyon chute & plunge splash foam, wind-bent Bezier grass banks, rain streaks, ring ripples, and additive radial amber firefly point lights. |
-| **`nullcast live scenes/v0.5/lakeside_seasons_24s.bscene --mode ascii-rgb`** | **`nullcast live scenes/v0.5/weather_waterfall_20s.bscene --mode half`** |
+*(Native `.bscene` text recipes live in [`scenes/v0.7/`](scenes/v0.7/), and ready-to-share GIFs & crisp `640×360` `.png` stills live in [`assets/v0.8/`](assets/v0.8/).)*
 
-*(Earlier engine generations — **`v0.4.0`**, **`v0.2.0`**, and **`v0.1.0`** — live in [`archive/`](archive/) and [Archive: Earlier Versions](#archive-earlier-versions-v040-v020--v010) below.)*
+*(Earlier engine generations — **`v0.6.0`**, **`v0.5.0`**, **`v0.4.0`**, **`v0.2.0`**, and **`v0.1.0`** — live in [`archive/`](archive/) and [Archive: Earlier Versions](#archive-earlier-versions-v060-v050-v040-v020--v010) below.)*
 
 ---
 
@@ -39,8 +34,10 @@ Rendered directly by **`nullcast`** (`pipeline color`, pure CPU Rust with dual-r
   - `half`: `1×2` half-blocks (` `, `▀`, `▄`, `█`, supports both `1bit` and 24-bit `color`)
   - `sixel`: VT340/XTerm monochrome DCS Sixel with 6-row RLE bands
   - `kitty`: chunked Base64 Kitty graphics APC (`f=24`, `a=T`, `i=1`, supports both `1bit` and 24-bit `color`)
-- **Pure-Rust 1-Bit & 256-Color GIF89a, P6 PPM & ANSI (`src/gif.rs`, `src/main.rs`):** Built-in zero-dependency LZW GIF exporter supporting 2-color `1bit` scenes and 256-color perceptual `6×7×6 + 4 neutral gray` Bayer-dithered `color` scenes (`GifColorWriter`), plus streaming Netpbm `P6` (`.ppm` / `-`) and DEC 2026 `.ansi` frame export.
-- **Offline Scene & WASM Browser Studio ([`tools/studio.html`](tools/studio.html), `wasm/`):** Single-file, zero-dependency visual `.bscene` editor featuring live in-browser rendering for both `1bit` and `color` scenes via `./scripts/build-wasm.sh` -> `tools/nullcast.wasm` (`nc_render_rgba_frame`), offline file picker support for `file://`, and automatic XZ/ZY JS fallback preview.
+- **Pure-Rust 1-Bit, 256-Color GIF89a, Lossless PNG, P6 PPM & ANSI (`src/gif.rs`, `src/png.rs`, `src/main.rs`):** Built-in zero-dependency LZW GIF exporter (`1bit` 2-color & `color` 256-color Bayer-dithered `GifColorWriter`), streaming uncompressed-DEFLATE lossless 24-bit RGB/32-bit RGBA `.png` exporter (`~64 KB` staging memory) + RFC 1951 Inflate `.png` decoder, plus binary Netpbm `P6` (`.ppm` / `-`) and DEC 2026 `.ansi` frame export.
+- **Composable 2D Layers, Pixel Stamps & Full-Color 3D SDFs (`src/dsl.rs`, `src/layers.rs`, `src/sdf.rs`, `src/accel.rs`, `src/render.rs`):** Author arbitrary back-to-front color worlds directly in `.bscene` (`sky`, `ridge`, `ground`, `pattern`, `shape2d`, `sprite`, `water_mirror`, `particles`, `sdf3d`), define inline `stamp` pixel-art grids (`scale2x` EPX upscaling), and raymarch full-color 3D SDF geometry (`color "#hex"`, HDR `emissive`, `roughness`, `pattern grid|fbm|checker|rings`).
+- **Global Asset Bank & Built-In `nullcast mcp` Server (`src/assets.rs`, `src/mcp.rs`, `src/json.rs`, `assets_bank/`):** Ships 16 clean-room built-in pixel stamps, 6 palettes, and 3 starter templates plus sandboxed `manifest.json` pack loading (`.png`, `.ppm`, `.pgm`, `.stamp`). Run `nullcast mcp` to expose `search_assets`, `list_palettes`, `get_scene_syntax`, `render_preview` (PNG + ASCII), and sandboxed `export_scene` over JSON-RPC 2.0 `stdin`/`stdout` so any AI client composes scenes in ~30 lines of text while CPU Rust renders pixels locally.
+- **Offline Scene & WASM Browser Studio ([`tools/studio.html`](tools/studio.html), `wasm/`):** Single-file, zero-dependency visual `.bscene` editor featuring live in-browser editing & PNG saving for `1bit`, `color`, composable layers, and color 3D scenes via `./scripts/build-wasm.sh` -> `tools/nullcast.wasm` (`nc_render_rgba_frame`), offline file picker support for `file://`, and automatic XZ/ZY JS fallback preview.
 - **External Ingest & Painterly Stream Filter (`src/ingest.rs`):** Streams sorted `.pgm`/`.ppm` frames or live `stdin` (`P5`/`P6`/`--raw-gray`) directly into `.bvid`, animated 256-color `.gif`, or live terminal playback (`--mode ascii-rgb|half|kitty`), with optional `--filter painterly` temporal trail accumulation (`0.35 * curr + 0.65 * prev`) + separable box smoothing.
 
 ---
@@ -72,10 +69,15 @@ Build with the cgroup-capped low-RAM wrapper (or `CARGO_BUILD_JOBS=2`):
 ### Live Terminal Playback
 
 ```bash
-# Color atmospheric scenes (semantic ASCII-RGB & 24-bit half-blocks)
-./target/release/nullcast live scenes/v0.5/christmas_tree_12s.bscene --mode ascii-rgb
-./target/release/nullcast live scenes/v0.5/lakeside_seasons_24s.bscene --mode ascii-rgb
-./target/release/nullcast live scenes/v0.5/weather_waterfall_20s.bscene --mode half
+# Latest v0.8.0 scenes (composable layers, AssetBank stamps & color 3D SDFs)
+./target/release/nullcast live scenes/v0.7/cyberpunk_alley_4s.bscene --mode ascii-rgb
+./target/release/nullcast live scenes/v0.7/cozy_village_6s.bscene --mode half
+./target/release/nullcast live scenes/v0.7/neon_3d_orbit_6s.bscene --mode ascii-rgb
+
+# Archived v0.5/v0.6 color atmospheric scenes
+./target/release/nullcast live archive/scenes/v0.5/christmas_tree_12s.bscene --mode ascii-rgb
+./target/release/nullcast live archive/scenes/v0.5/lakeside_seasons_24s.bscene --mode ascii-rgb
+./target/release/nullcast live archive/scenes/v0.5/weather_waterfall_20s.bscene --mode half
 
 # Archived 1-bit SDF scenes (pure 0/1 mode & 8x density Braille mode)
 ./target/release/nullcast live archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene --mode bin
@@ -83,16 +85,28 @@ Build with the cgroup-capped low-RAM wrapper (or `CARGO_BUILD_JOBS=2`):
 ./target/release/nullcast live archive/scenes/v0.1/loop_tunnel_4s.bscene --mode half --width 128 --height 72
 ```
 
-### Bake, Export GIF/PPM/ANSI, Stream Playback & Diagnostics
+### Bake, Export PNG/GIF/PPM/ANSI, Gemini Prompting & Diagnostics
 
 ```bash
 # Live hot-reload while editing color or 1-bit .bscene files
-./target/release/nullcast watch scenes/v0.5/christmas_tree_12s.bscene --mode ascii-rgb
+./target/release/nullcast watch scenes/v0.7/cyberpunk_alley_4s.bscene --mode ascii-rgb
 
-# Export a 256-color/1-bit GIF or stream raw P6 PPM / ANSI frames (O(1) RAM)
-./target/release/nullcast export scenes/v0.5/christmas_tree_12s.bscene -o tree.gif --scale 2 --loop
-./target/release/nullcast export scenes/v0.5/lakeside_seasons_24s.bscene -o lakeside.gif --scale 2 --loop
-./target/release/nullcast export scenes/v0.5/christmas_tree_12s.bscene -o - --threads 4 > stream.ppm
+# Export a lossless 24-bit PNG still (or 720p HD!), 256-color/1-bit GIF, or stream P6 PPM
+./target/release/nullcast export scenes/v0.7/cozy_village_6s.bscene -o village_hd.png --width 1280 --height 720
+./target/release/nullcast export scenes/v0.7/cyberpunk_alley_4s.bscene -o alley.gif --scale 2 --loop
+./target/release/nullcast export archive/scenes/v0.5/christmas_tree_12s.bscene -o tree.gif --scale 2 --loop
+./target/release/nullcast export scenes/v0.7/cyberpunk_alley_4s.bscene -o - --threads 4 > stream.ppm
+
+# Browse built-in & external pixel stamps or verify assets_bank/
+./target/release/nullcast assets list
+./target/release/nullcast assets verify assets_bank
+
+# Generate a .bscene recipe using Gemini prompting (zero pip packages; --show-prompt works without API key)
+python3 tools/gemini_prompt.py --show-prompt "autumn shrine beside a glowing lake"
+# GEMINI_API_KEY=... python3 tools/gemini_prompt.py "moonlit cyberpunk alley" -o alley.png --width 640 --height 360
+
+# Optional MCP stdio server for AI-assisted scene prompting (Antigravity / Claude Desktop / Cursor)
+./target/release/nullcast mcp --asset-dir assets_bank --out-dir ./nullcast_out
 
 # Stream piped ffmpeg footage through --filter painterly live or to 256-color GIF
 ffmpeg -i clip.mp4 -vf scale=160:90 -f image2pipe -vcodec ppm - | \
@@ -114,10 +128,34 @@ ffmpeg -i clip.mp4 -vf scale=160:90 -f image2pipe -vcodec ppm - | \
 ./target/release/nullcast inspect archive/scenes/v0.4/citadel_short_film_12s.bscene --frame 150 --out-dir diag/
 
 # Measure live frame time, bake speed, compression, and -t 1 == -t 4 SHA-256 determinism
-./target/release/nullcast bench scenes/v0.5/christmas_tree_12s.bscene
+./target/release/nullcast bench scenes/v0.7/cyberpunk_alley_4s.bscene
 ```
 
 See [COMMANDS.md](COMMANDS.md) for all flags, interactive key bindings, and multi-shot timeline syntax.
+
+### AI-Assisted Prompting Only (Gemini or Optional `nullcast mcp`)
+
+`nullcast` contains **zero AI weights or neural inference** — all pixel synthesis happens deterministically on your CPU. You can use AI strictly to **prompt/author `.bscene` text recipes**, choosing either direct Gemini prompting or optional MCP:
+
+1. **Direct Gemini Prompting (Recommended right now, zero MCP setup):**
+   - **Gemini Web / AI Studio (no API key needed):** Copy the ready-to-use prompt guide in [`prompts/GEMINI_PROMPT.md`](prompts/GEMINI_PROMPT.md) (or print a filled prompt via `python3 tools/gemini_prompt.py --show-prompt "autumn shrine by a lake"`), paste Gemini's `.bscene` output into `scene.bscene`, and run `./target/release/nullcast export scene.bscene -o scene.png --width 640 --height 360 --frame 30`.
+   - **Gemini API (zero third-party Python packages, stdlib only):**
+     ```bash
+     export GEMINI_API_KEY="your-key"
+     python3 tools/gemini_prompt.py "moonlit cyberpunk alley with puddles" -o out/alley.png --width 640 --height 360 --scene-out out/alley.bscene
+     ./target/release/nullcast export out/alley.bscene -o out/alley.gif --scale 2 --loop
+     ```
+2. **Optional MCP Server (`nullcast mcp` — also prompting-only):** Add this entry to an MCP-capable client (Antigravity, Claude Desktop, Cursor) if you want the model to discover `assets_bank/` stamps, validate `.bscene` recipes, and invoke CPU `.png`/`.gif` exports directly:
+   ```json
+   {
+     "mcpServers": {
+       "nullcast": {
+         "command": "/path/to/nullcast",
+         "args": ["mcp", "--asset-dir", "/path/to/assets_bank", "--out-dir", "./nullcast_out"]
+       }
+     }
+   }
+   ```
 
 ---
 
@@ -127,9 +165,12 @@ Measured with `./bench.sh` (release build, `./scripts/safe-cargo.sh`, zero exter
 
 | Engine | Scene | Resolution | Frames | Live Rate | Multi-Thread (`-t 4`) | Output / Compression | `-t 1 == -t 4` SHA-256 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `v0.6.0` | `scenes/v0.5/christmas_tree_12s.bscene` | `160×90` | `360 @ 30fps` | `268.8 fps` (`3.72 ms/f`) | `1.40 s` (render 360f) | `52,171 B/f` `ascii-rgb` · `3.6M` GIF | Match |
-| `v0.5.0` | `scenes/v0.5/lakeside_seasons_24s.bscene` | `160×90` | `720 @ 30fps` | `307.8 fps` (`3.25 ms/f`) | `2.50 s` (render 720f) | `24,067 B/f` `ascii-rgb` · `5.3M` GIF | Match |
-| `v0.5.0` | `scenes/v0.5/weather_waterfall_20s.bscene` | `160×90` | `600 @ 30fps` | `473.2 fps` (`2.11 ms/f`) | `1.31 s` (render 600f) | `36,202 B/f` `ascii-rgb` · `4.3M` GIF | Match |
+| `v0.8.0` | `scenes/v0.7/cyberpunk_alley_4s.bscene` | `160×90` | `120 @ 30fps` | `357.2 fps` (`2.80 ms/f`) | `0.34 s` (render 120f) | `102,494 B/f` `ascii-rgb` · `5.2M` RSS | Match |
+| `v0.8.0` | `scenes/v0.7/cozy_village_6s.bscene` | `160×90` | `180 @ 30fps` | `278.9 fps` (`3.59 ms/f`) | `0.63 s` (render 180f) | `720p PNG` in `179.5 ms` (`48.3 MB` RSS) | Match |
+| `v0.8.0` | `scenes/v0.7/neon_3d_orbit_6s.bscene` | `160×90` | `180 @ 30fps` | `80.0 fps` (`12.50 ms/f`) | `2.24 s` (render 180f) | Color 3D SDF + shadows + grid + bloom | Match |
+| `v0.6.0` | `archive/scenes/v0.5/christmas_tree_12s.bscene` | `160×90` | `360 @ 30fps` | `255.8 fps` (`3.91 ms/f`) | `1.41 s` (render 360f) | `51,403 B/f` `ascii-rgb` · `3.6M` GIF | Match |
+| `v0.5.0` | `archive/scenes/v0.5/lakeside_seasons_24s.bscene` | `160×90` | `720 @ 30fps` | `308.1 fps` (`3.25 ms/f`) | `2.44 s` (render 720f) | `23,068 B/f` `ascii-rgb` · `5.3M` GIF | Match |
+| `v0.5.0` | `archive/scenes/v0.5/weather_waterfall_20s.bscene` | `160×90` | `600 @ 30fps` | `469.2 fps` (`2.13 ms/f`) | `1.31 s` (render 600f) | `35,203 B/f` `ascii-rgb` · `4.3M` GIF | Match |
 | `v0.4.0` | `archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene` | `128×36` | `180 @ 30fps` | `86.4 fps` (`11.58 ms/f`) | `2.16 s` (bake) | `35,452 B` `.bvid` (`2.92×`, `7.4%` vs v1) | Match |
 | `v0.4.0` | `archive/scenes/v0.4/citadel_short_film_12s.bscene` | `128×36` | `360 @ 30fps` | `56.8 fps` (`17.61 ms/f`) | `6.68 s` (bake) | `17,760 B` `.bvid` (`11.68×`, `2.5%` vs v1) | Match |
 | `v0.4.0` | `archive/scenes/v0.4/kinetic_array_orbit_8s.bscene` | `128×36` | `240 @ 30fps` | `82.2 fps` (`12.16 ms/f`) | `2.81 s` (bake) | `33,062 B` `.bvid` (`4.18×`, `3.8%` vs v1) | Match |
@@ -139,7 +180,7 @@ Measured with `./bench.sh` (release build, `./scripts/safe-cargo.sh`, zero exter
 | `v0.1.0` | `archive/scenes/v0.1/loop_tunnel_4s.bscene` | `128×36` | `120 @ 30fps` | `438.7 fps` (`2.28 ms/f`) | `0.28 s` (bake) | `22,905 B` `.bvid` (`3.02×`) | Match |
 | `v0.1.0` | `archive/scenes/v0.1/monolith_orbit_10s.bscene` | `128×36` | `300 @ 30fps` | `76.4 fps` (`13.09 ms/f`) | `3.81 s` (bake) | `25,703 B` `.bvid` (`6.72×`) | Match |
 
-Peak RSS measurements (`/usr/bin/time -v`): **~4.5–5.0 MB** for truecolor scenes (`5,012 KB` benching `christmas_tree`, `4,684 KB` exporting `320×180` GIF, `4,948 KB` benching `lakeside_seasons`) and **~4.0–4.3 MB** for 900-frame `1bit` bakes (`4,084 KB` at `128×36`, `4,584 KB` at `256×144`).
+Peak RSS measurements (`/usr/bin/time -v`): **~4.9–5.3 MB** at `160×90` (`5,332 KB` benching `cyberpunk_alley_4s`, `5,040 KB` benching `lakeside_seasons`, `4,896 KB` exporting `320×180` GIF), **~4.2–4.8 MB** for 900-frame `1bit` bakes (`4,192 KB` at `128×36`, `4,820 KB` at `256×144`), and **`48,252 KB`** (~47 MB) when exporting native `1280×720` HD PNG stills.
 
 ---
 
@@ -164,32 +205,40 @@ Or run workspace unit & integration tests (including codec hardening & WASM ABI)
 ```text
 .cargo/config.toml         # Compiler job cap (jobs = 2)
 Cargo.toml                 # Zero external dependencies; thin LTO release profile
+assets_bank/               # Sample external starter pack (manifest.json + .stamp sprites)
 assets/
-  v0.5/                    # v0.5.0 truecolor 256-color GIF renders
-  christmas/               # Seasonal HD 720p MP4/GIF/PNG & ASCII-RGB showcases
-scenes/v0.5/               # Truecolor atmospheric .bscene scenes
+  v0.8/                    # v0.8.0 asset-bank, color 3D SDF & composable layer GIF/PNG renders
+scenes/
+  v0.7/                    # v0.7/v0.8 composable 2D layers, stamps & color 3D SDF scenes
 archive/
-  assets/v0.{1,2,4}/       # Archived GIF & PNG renders from earlier versions
-  scenes/v0.{1,2,4}/       # Archived .bscene scenes from v0.1.0, v0.2.0 & v0.4.0
+  assets/v0.{1,2,4,5}/     # Archived GIF & PNG renders from earlier versions
+  assets/christmas/        # Archived v0.6.0 HD 720p MP4/GIF/PNG & ASCII-RGB showcases
+  scenes/v0.{1,2,4,5}/     # Archived .bscene scenes from v0.1.0, v0.2.0, v0.4.0, v0.5.0 & v0.6.0
 src/
   lib.rs                   # #![forbid(unsafe_code)], shared errors & modes
-  main.rs                  # CLI (live, watch, bake, play, ingest, export, inspect, inspect-bvid, bench)
-  color.rs                 # Linear Rgb, color ramps, seasonal blend, fbm_2d, MaterialTag glyphs
-  post.rs                  # O(1) separable box blur, highlight bloom & atmospheric haze
-  layers.rs                # 2D procedural painterly layers, planar reflection & deterministic particles
+  main.rs                  # CLI (live, watch, bake, play, ingest, export, assets, mcp, inspect, inspect-bvid, bench)
+  color.rs                 # Linear Rgb, color ramps, SpriteImage, EPX/Scale2x, blitter, fbm_2d
+  post.rs                  # O(1) separable box blur (3-buffer layout), highlight bloom & haze
+  layers.rs                # Composable 2D layers, presets, planar reflection & deterministic particles
+  png.rs                   # Zero-dep lossless PNG writer & bounded RFC 1951 DEFLATE PNG decoder
+  json.rs                  # Zero-dep RFC 8259 JSON parser/encoder (shared by AssetBank & MCP)
+  assets.rs                # Clean-room built-in stamps/palettes/templates + sandboxed manifest loader
+  mcp.rs                   # Zero-dep JSON-RPC 2.0 stdio MCP server (`nullcast mcp`)
   math.rs                  # Vec3, Aabb, CameraBasis, integer hashes, loop phase
-  dsl.rs                   # .bscene parser (1bit & color), timelines, ceilings, path checks
-  sdf.rs                   # Analytic SDFs, CSG, 3x3 seam-free infinite biomes
-  accel.rs                 # Contiguous pre-order FlatBvh + scene compiler
-  render.rs                # Work-stealing tile renderer, temporal reprojection, rigs
+  dsl.rs                   # .bscene parser (1bit, color, layers, stamps, timelines, security checks)
+  sdf.rs                   # Analytic SDFs, 1-bit & RGB CSG materials, 3x3 seam-free infinite biomes
+  accel.rs                 # Contiguous pre-order FlatBvh (1-bit & Color) + scene compiler
+  render.rs                # Work-stealing 1-bit & Color 3D tile renderer, reprojection, rigs
   quantize.rs              # 64x64 blue-noise + Bayer LUTs, hysteresis, SWAR u64
   codec.rs                 # Streaming .bvid v1/v2 codec, BVIX seek table, hardened decoder
-  ingest.rs                # Streaming P5/P6/raw ingest + --filter painterly to .bvid / .gif / live
+  ingest.rs                # Streaming/single P5/P6/raw loader & painterly ingest pipeline
   gif.rs                   # Pure-Rust 2-color & 256-color Bayer GIF89a + LZW exporter
   present.rs               # Mux-aware DEC 2026 presenter (ascii-rgb/bin/braille/half/sixel/kitty)
 tests/
   codec_hardening.rs       # Adversarial & mutation tests for untrusted .bvid streams
 wasm/                      # Zero-dependency cdylib WebAssembly engine (1bit & color) for tools/studio.html
+prompts/GEMINI_PROMPT.md   # Copy-paste Gemini prompt specification for authoring .bscene recipes
+tools/gemini_prompt.py     # Stdlib-only Python helper (Gemini API or --show-prompt -> nullcast export)
 tools/studio.html          # Zero-dependency offline 1-bit & color WASM browser studio
 install.sh / install.ps1   # SHA-256 verified prebuilt binary installers
 scripts/safe-cargo.sh      # Low-RAM cgroup-capped cargo wrapper
@@ -207,9 +256,29 @@ bench.sh                   # Automated test, benchmark, RSS & determinism suite
 
 ---
 
-## Archive: Earlier Versions (`v0.4.0`, `v0.2.0` & `v0.1.0`)
+## Archive: Earlier Versions (`v0.6.0`, `v0.5.0`, `v0.4.0`, `v0.2.0` & `v0.1.0`)
 
-The first three versioned asset & scene sets live inside [`archive/scenes/`](archive/scenes/) and [`archive/assets/`](archive/assets/).
+Earlier versioned asset & scene sets live inside [`archive/scenes/`](archive/scenes/) and [`archive/assets/`](archive/assets/).
+
+<details>
+<summary><strong>Engine v0.6.0 — Holiday Aurora Christmas Tree Showcase (1 scene, 720p + ASCII-RGB)</strong></summary>
+
+| Terminal `--mode ascii-rgb` ↔ `1280×720` CPU Bloom | Native `1280×720` Procedural Holiday Showcase |
+| :---: | :---: |
+| ![nullcast christmas tree split ascii-rgb vs 720p bloom](archive/assets/christmas/christmas_tree_split_hero.png) | ![nullcast christmas tree 12s winter aurora loop](archive/assets/christmas/christmas_tree.gif) |
+| **Seasonal Night Aurora & Christmas Tree (12s loop)**<br>Left: genuine `--mode ascii-rgb` (`*`, `+`, `/`, `\`, `~`, `o`); Right: native `1280×720` HDR bloom. Includes `1280×720` H.264 showcase videos ([HD](archive/assets/christmas/christmas_tree_hd.mp4), [ASCII-RGB](archive/assets/christmas/christmas_tree_ascii_hd.mp4), [Split](archive/assets/christmas/christmas_tree_showcase.mp4)) & [ASCII GIF](archive/assets/christmas/christmas_tree_ascii.gif).<br>**`nullcast live archive/scenes/v0.5/christmas_tree_12s.bscene --mode ascii-rgb`** | **Northern Lights, Tree Topper & Frozen Pond (12s)**<br>`255.8 fps` at `160×90` (`3.91 ms/f`), 6-tier conifer boughs, Bezier tinsel ribbons, 54 additive ornaments, wrapped gifts, phase snow, and planar reflection.<br>**`nullcast export archive/scenes/v0.5/christmas_tree_12s.bscene --scale 2 --loop -o tree.gif`** |
+
+</details>
+
+<details>
+<summary><strong>Engine v0.5.0 — Truecolor Atmospheric Presets (2 scenes, dual-radius bloom & reflections)</strong></summary>
+
+| `archive/scenes/v0.5/lakeside_seasons_24s.bscene` | `archive/scenes/v0.5/weather_waterfall_20s.bscene` |
+| :---: | :---: |
+| ![Four-season willow lakeside 24s loop](archive/assets/v0.5/lakeside_seasons.gif) | ![Moonlit canyon waterfall and fireflies 20s loop](archive/assets/v0.5/weather_waterfall.gif) |
+| **Four-Season Willow Lakeside (24s seamless loop)**<br>`308.1 fps` (`3.25 ms/f`), `fbm_2d` foliage + Bezier willow strands & pendulum swing, planar mirror ripple water reflection, phase-looping leaves/snow/fireflies, dual-radius bloom & haze across Spring → Summer → Autumn → Winter.<br>**`nullcast live archive/scenes/v0.5/lakeside_seasons_24s.bscene --mode ascii-rgb`** | **Moonlit Canyon Waterfall & Fireflies (20s seamless loop)**<br>`469.2 fps` (`2.13 ms/f`), glowing canyon chute & plunge splash foam, wind-bent Bezier grass banks, rain streaks, ring ripples, and additive radial amber firefly point lights.<br>**`nullcast live archive/scenes/v0.5/weather_waterfall_20s.bscene --mode half`** |
+
+</details>
 
 <details>
 <summary><strong>Engine v0.4.0 — CSG Rotation, Array Repeat & .bvid v2 (3 scenes)</strong></summary>
@@ -260,7 +329,7 @@ The first three versioned asset & scene sets live inside [`archive/scenes/`](arc
 - **Signed Distance Fields & Sphere Tracing:** Analytic primitive SDFs, smooth CSG polynomial blending, ambient occlusion heuristics, and soft penumbra shadow math build on published foundations by **Inigo Quilez** ([iquilezles.org](https://iquilezles.org/articles/)), alongside over-relaxed sphere tracing by **John C. Hart** (*Sphere Tracing*, 1996).
 - **Ordered Blue-Noise & Bayer Halftoning:** `64×64` blue-noise rank permutation implements the **Void-and-Cluster** method by **Robert Ulichney** (*Proc. SPIE 1913*, 1993); optional `4×4` threshold matrices implement **Bryce E. Bayer** (1973).
 - **Procedural Noise & Atmospheric Creative Inspirations:** `2D fBm` value noise follows **Ken Perlin**'s octave synthesis tradition. The atmospheric truecolor ASCII renders (`lakeside_seasons`, `weather_waterfall`) and painterly ingest trail filter were inspired aesthetically by atmospheric terminal art & creative-coding studies including **lakeside.py**, **@GLYPH.REALMS**, and **@VINILS** (with zero copied source code or third-party media).
-- **Open Specifications & Showcase Utilities:** GIF89a / LZW (expired patents), Netpbm, ANSI/DEC Mode 2026, VT340 Sixel, Kitty Graphics Protocol (Kovid Goyal), Unicode Braille, and NIST FIPS 180-4 SHA-256. External local packaging utilities (`FFmpeg`/`libx264`, `DejaVu Sans Mono` under Bitstream Vera License, `Pillow` under MIT-CMU) are used solely out-of-process to generate the pre-rendered showcase assets in `assets/christmas/`.
+- **Open Specifications & Showcase Utilities:** GIF89a / LZW (expired patents), PNG (uncompressed DEFLATE), Netpbm, ANSI/DEC Mode 2026, VT340 Sixel, Kitty Graphics Protocol (Kovid Goyal), Unicode Braille, RFC 8259 JSON / JSON-RPC 2.0 MCP, and NIST FIPS 180-4 SHA-256. External local packaging utilities (`FFmpeg`/`libx264`, `DejaVu Sans Mono` under Bitstream Vera License, `Pillow` under MIT-CMU) are used solely out-of-process to generate the archived showcase assets in `archive/assets/christmas/`. Optional Gemini prompts ([`prompts/GEMINI_PROMPT.md`](prompts/GEMINI_PROMPT.md), [`tools/gemini_prompt.py`](tools/gemini_prompt.py)) write `.bscene` text recipes only; no neural weights live inside `nullcast`.
 
 ---
 

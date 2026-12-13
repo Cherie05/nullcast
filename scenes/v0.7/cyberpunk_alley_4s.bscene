@@ -1,0 +1,118 @@
+# Cyberpunk Neon Alley — Composable 2D Layers & AssetBank Sprites (4s Seamless Loop)
+pipeline color
+scene_preset custom
+
+render {
+    width 160
+    height 90
+    fps 30
+    duration 4.0
+    loop true
+}
+
+atmosphere {
+    bloom_threshold 0.56
+    bloom_strength 1.05
+    haze_strength 0.14
+}
+
+layer sky {
+    top "#040512"
+    mid "#120e36"
+    horizon "#3d165a"
+    stars 0.25
+    moon 0.82 0.18
+    moon_size 0.042
+    moon_color "#a5f3fc"
+    moon_crescent 0.40
+}
+
+layer ridge {
+    y 0.56
+    amp 0.14
+    freq 3.2
+    color "#070918"
+    ridge_color "#2c1d52"
+    fog 0.18
+    seed 404
+}
+
+layer pattern {
+    kind circuit
+    x 0.0
+    y 0.42
+    w 1.0
+    h 0.22
+    scale 8.0
+    speed 1.0
+    color_a "#050714"
+    color_b "#00f5d4"
+    blend add
+    opacity 0.12
+    glow 0.35
+}
+
+layer sprite {
+    asset cyber_tower
+    x 0.18
+    y 0.64
+    scale 1.25
+    anchor bottom_center
+    epx true
+    glow 0.45
+}
+
+layer sprite {
+    asset cyber_tower
+    x 0.78
+    y 0.64
+    scale 1.40
+    anchor bottom_center
+    flip_x true
+    epx true
+    glow 0.45
+}
+
+layer sprite {
+    asset neon_sign
+    x 0.49
+    y 0.42
+    scale 1.35
+    anchor center
+    bob_amp 0.015
+    bob_freq 1.0
+    glow 1.25
+}
+
+layer sprite {
+    asset lantern_post
+    x 0.35
+    y 0.64
+    scale 1.1
+    anchor bottom_center
+    glow 0.95
+}
+
+layer water_mirror {
+    y 0.65
+    tint "#0b0a26"
+    darken 0.76
+    ripple_amp 0.015
+    ripple_freq 28.0
+    speed 2.0
+    glint 0.85
+    sun_x 0.49
+}
+
+layer particles {
+    kind rain
+    count 150
+    speed 2.0
+    wind 0.45
+    size 1.0
+    color "#7dd3fc"
+    glow 0.45
+    y_min 0.0
+    y_max 0.95
+    seed 777
+}

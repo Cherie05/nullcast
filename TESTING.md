@@ -39,7 +39,10 @@ All builds and test runs follow the low-RAM workstation guardrails:
    - `tests/codec_hardening.rs`: feeds truncated headers, `u32::MAX` counts/payloads, overflow dimensions, corrupt v2 tile masks, corrupt RLE tags, malformed/non-monotonic `BVIX` seek entries (including delta pointers), and a 600-case deterministic byte-mutation corpus — verifying zero panics and bounded allocations.
    - `wasm/` unit tests + `./scripts/build-wasm.sh`: verifies safe `nc_alloc_input` / `nc_parse_scene` / `nc_render_frame` / `nc_render_rgba_frame` ABI natively and in `wasm32-unknown-unknown` for both `1bit` and `color` scenes.
 9. **Truecolor Atmospheric Pipeline, Blur/Bloom & 256-Color GIF (`src/color.rs`, `src/post.rs`, `src/layers.rs`, `src/present.rs`, `src/gif.rs`):**
-   - Verifies `fbm_2d` determinism, seasonal blending, planar water reflection symmetry, `NaN`-safe separable box blur + bloom headroom, `--mode ascii-rgb` escape coalescing & dirty cell-span diffing at `160×90`, `-t 1 == -t 4` bit-exact parity across `lakeside_seasons`, `weather_waterfall`, & `christmas_tree`, and 256-color LZW dictionary reset round-trips.
+   - Verifies `fbm_2d` determinism, seasonal blending, planar water reflection symmetry, `NaN`-safe separable box blur + bloom headroom, `--mode ascii-rgb` escape coalescing & dirty cell-span diffing at `160×90`, `-t 1 == -t 4` bit-exact parity across `lakeside_seasons`, `weather_waterfall`, `christmas_tree`, & `custom` scenes, and 256-color LZW dictionary reset round-trips.
+10. **Lossless PNG, Color 3D SDF, Asset Bank & MCP E2E (`src/png.rs`, `src/json.rs`, `src/assets.rs`, `src/mcp.rs`, `src/render.rs`):**
+   - Verifies lossless PNG encode/decode (`BTYPE=00`, `01`, `10`), filter unfiltering, CRC-32/Adler-32 checks, and corrupt header rejection.
+   - Verifies full-color 3D SDF raymarching (`emissive`, `roughness`, `pattern grid/fbm/checker/rings`), `AssetBank` manifest loading + traversal rejection, and full JSON-RPC 2.0 `nullcast mcp` E2E flow (`initialize` → `search_assets` → `render_preview` → sandboxed `export_scene` → blocked traversal).
 
 ---
 
@@ -48,9 +51,13 @@ All builds and test runs follow the low-RAM workstation guardrails:
 Baking or benchmarking any scene with `-t 1` and `-t 4` MUST emit identical SHA-256 digests:
 
 ```bash
-./target/release/nullcast bench scenes/v0.5/lakeside_seasons_24s.bscene
-./target/release/nullcast bench scenes/v0.5/weather_waterfall_20s.bscene
-./target/release/nullcast bench scenes/v0.5/christmas_tree_12s.bscene
+./target/release/nullcast assets verify assets_bank
+./target/release/nullcast bench scenes/v0.7/cyberpunk_alley_4s.bscene
+./target/release/nullcast bench scenes/v0.7/cozy_village_6s.bscene
+./target/release/nullcast bench scenes/v0.7/neon_3d_orbit_6s.bscene
+./target/release/nullcast bench archive/scenes/v0.5/lakeside_seasons_24s.bscene
+./target/release/nullcast bench archive/scenes/v0.5/weather_waterfall_20s.bscene
+./target/release/nullcast bench archive/scenes/v0.5/christmas_tree_12s.bscene
 ./target/release/nullcast bench archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene
 ./target/release/nullcast bench archive/scenes/v0.4/citadel_short_film_12s.bscene
 ./target/release/nullcast bench archive/scenes/v0.4/kinetic_array_orbit_8s.bscene

@@ -2,7 +2,9 @@ use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::accel::SceneAccel;
-use crate::dsl::{BiomeKind, CameraConfig, CameraPath, SceneSpec, TransitionKind};
+use crate::color::{fbm_2d, ColorFrame, MaterialTag, Rgb};
+use crate::dsl::{BiomeKind, CameraConfig, CameraPath, SceneSpec, SurfacePattern, TransitionKind};
+use crate::layers::for_each_frame_row_strip;
 use crate::math::{
     clamp_f32, lerp_f32, loop_cos, loop_phase, loop_sin, smoothstep, CameraBasis, Vec3,
 };
@@ -987,6 +989,252 @@ pub fn render_temporal_frame(
     curr_cam
 }
 
+#[inline]
+fn eval_surface_pattern(pat: SurfacePattern, base: Rgb, p: Vec3) -> Rgb {
+    match pat {
+        SurfacePattern::Solid => base,
+        SurfacePattern::Checker => {
+            let cx = (p.x * 1.5).floor() as i32;
+            let cz = (p.z * 1.5).floor() as i32;
+            let cy = (p.y * 1.5).floor() as i32;
+            let k = if ((cx + cy + cz) & 1) == 0 { 1.06 } else { 0.42 };
+            base.scale(k)
+        }
+        SurfacePattern::Fbm => {
+            let n = fbm_2d(p.x * 1.25 + p.y * 0.4, p.z * 1.25 - p.y * 0.3, 3, 1337);
+            base.scale(0.58 + 0.68 * n)
+        }
+        SurfacePattern::Grid => {
+            let gx = (p.x * 1.5).fract().abs();
+            let gz = (p.z * 1.5).fract().abs();
+            let line = gx < 0.06 || gx > 0.94 || gz < 0.06 || gz > 0.94;
+            if line {
+                base.scale(1.45)
+            } else {
+                base.scale(0.55)
+            }
+        }
+        SurfacePattern::Rings => {
+            let r = (p.x * p.x + p.z * p.z).sqrt();
+            let w = (r * 4.5 + p.y * 1.2).sin() * 0.5 + 0.5;
+            base.scale(0.55 + 0.65 * w)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_color_sdf_ray(
+    spec: &SceneSpec,
+    accel: &SceneAccel,
+    ctx: &FrameEvalContext,
+    px: usize,
+    py: usize,
+    inv_w: f32,
+    inv_h: f32,
+    pixel_cone: f32,
+    effective_max_dist: f32,
+) -> Option<Rgb> {
+    let light = &spec.light;
+    let u_ndc = 2.0 * ((px as f32 + 0.5) * inv_w) - 1.0;
+    let v_ndc = 1.0 - 2.0 * ((py as f32 + 0.5) * inv_h);
+    let rd = ctx.camera.ray_dir(u_ndc, v_ndc);
+
+    let (hit_t, _) = sphere_trace(
+        accel,
+        ctx.camera.origin,
+        rd,
+        spec.render.max_steps,
+        effective_max_dist,
+        pixel_cone,
+        ctx.anim,
+    )?;
+
+    let fog_factor = 1.0 - (-light.fog_density * hit_t).exp();
+    if fog_factor > 0.94 {
+        return Some(light.fog_color);
+    }
+
+    let hit_p = ctx.camera.origin.add(rd.scale(hit_t));
+    let mat = accel.eval_color(hit_p, ctx.anim);
+    let base = eval_surface_pattern(mat.pattern, mat.color, hit_p);
+
+    let normal = estimate_normal(accel, hit_p, hit_t, ctx.anim);
+    let ndotl = normal.dot(light.dir).max(0.0);
+    let shadow = if ndotl > 0.01 && fog_factor < 0.80 {
+        let shadow_ro = hit_p.add(normal.scale(0.02 + pixel_cone * hit_t * 0.4));
+        soft_shadow(accel, shadow_ro, light.dir, light.shadow_softness, ctx.anim)
+    } else {
+        1.0
+    };
+    let ao = if fog_factor < 0.82 {
+        ambient_occlusion(accel, hit_p, normal, light.ao_strength, ctx.anim)
+    } else {
+        1.0
+    };
+
+    let view_dir = rd.scale(-1.0);
+    let half_v = light.dir.add(view_dir).normalize();
+    let shininess = 8.0 + (1.0 - mat.roughness.clamp(0.02, 1.0)) * 72.0;
+    let spec_term = normal.dot(half_v).max(0.0).powf(shininess)
+        * (0.55 - 0.45 * mat.roughness.clamp(0.02, 1.0));
+    let sky_fill = 0.5 + 0.5 * normal.y;
+    let rim = (1.0 - normal.dot(view_dir).max(0.0)).powi(3);
+
+    let direct_lit = light.color.scale(0.85 * ndotl * shadow);
+    let ambient_lit = light.sky_horizon.scale(light.ambient * 0.95 + 0.18 * sky_fill);
+    let spec_lit = light.color.scale(spec_term * shadow);
+    let rim_lit = light.sky_horizon.scale(0.18 * rim);
+
+    let surface = base * (direct_lit + ambient_lit).scale(ao) + spec_lit + rim_lit + mat.emissive;
+    let fogged = surface.lerp(light.fog_color, fog_factor);
+    Some(Rgb::new(
+        fogged.r.max(0.0),
+        fogged.g.max(0.0),
+        fogged.b.max(0.0),
+    ))
+}
+
+#[inline]
+fn eval_color_sdf_sky(
+    spec: &SceneSpec,
+    ctx: &FrameEvalContext,
+    px: usize,
+    py: usize,
+    inv_w: f32,
+    inv_h: f32,
+) -> Rgb {
+    let u_ndc = 2.0 * ((px as f32 + 0.5) * inv_w) - 1.0;
+    let v_ndc = 1.0 - 2.0 * ((py as f32 + 0.5) * inv_h);
+    let rd = ctx.camera.ray_dir(u_ndc, v_ndc);
+    let up = rd.y.clamp(0.0, 1.0);
+    spec.light.sky_horizon.lerp(spec.light.sky_top, up.powf(0.65))
+}
+
+/// Render a full-color 3D SDF frame deterministically across parallel row strips into `out`.
+pub fn render_color_sdf_into(
+    spec: &SceneSpec,
+    accel: &SceneAccel,
+    frame: u32,
+    threads: usize,
+    bg_transparent: bool,
+    opacity: f32,
+    out: &mut ColorFrame,
+) {
+    let w = spec.render.width as usize;
+    let h = spec.render.height as usize;
+    if w == 0 || h == 0 || opacity <= 0.0 {
+        return;
+    }
+    let inv_w = 1.0 / (w as f32);
+    let inv_h = 1.0 / (h as f32);
+    let plan = build_frame_plan(spec, frame);
+    let effective_max_dist = if spec.light.fog_density > 1e-3 {
+        spec.render.max_dist.min(2.55 / spec.light.fog_density).max(6.0)
+    } else {
+        spec.render.max_dist
+    };
+    let op = opacity.clamp(0.0, 1.0);
+
+    for_each_frame_row_strip(out, 0, h, threads, |y0, strip_rgb, strip_tags| {
+        let rows = strip_rgb.len() / w;
+        for ly in 0..rows {
+            let py = y0 + ly;
+            let row_off = ly * w;
+            for px in 0..w {
+                let sampled: Option<Rgb> = match &plan {
+                    FrameRenderPlan::Single(ctx) => {
+                        let cone = (ctx.camera.tan_half_fov * 2.0 * inv_h).max(1e-4);
+                        eval_color_sdf_ray(
+                            spec,
+                            accel,
+                            ctx,
+                            px,
+                            py,
+                            inv_w,
+                            inv_h,
+                            cone,
+                            effective_max_dist,
+                        )
+                    }
+                    FrameRenderPlan::Dissolve { from, to, alpha } => {
+                        let c0 = (from.camera.tan_half_fov * 2.0 * inv_h).max(1e-4);
+                        let c1 = (to.camera.tan_half_fov * 2.0 * inv_h).max(1e-4);
+                        let a = eval_color_sdf_ray(
+                            spec,
+                            accel,
+                            from,
+                            px,
+                            py,
+                            inv_w,
+                            inv_h,
+                            c0,
+                            effective_max_dist,
+                        );
+                        let b = eval_color_sdf_ray(
+                            spec,
+                            accel,
+                            to,
+                            px,
+                            py,
+                            inv_w,
+                            inv_h,
+                            c1,
+                            effective_max_dist,
+                        );
+                        match (a, b) {
+                            (Some(ca), Some(cb)) => Some(ca.lerp(cb, *alpha)),
+                            (Some(ca), None) if !bg_transparent => {
+                                Some(ca.lerp(eval_color_sdf_sky(spec, to, px, py, inv_w, inv_h), *alpha))
+                            }
+                            (None, Some(cb)) if !bg_transparent => Some(
+                                eval_color_sdf_sky(spec, from, px, py, inv_w, inv_h).lerp(cb, *alpha),
+                            ),
+                            (Some(ca), None) => Some(ca.scale(1.0 - *alpha)),
+                            (None, Some(cb)) => Some(cb.scale(*alpha)),
+                            (None, None) => None,
+                        }
+                    }
+                };
+
+                match sampled {
+                    Some(col) => {
+                        let dst = Rgb::from_arr(strip_rgb[row_off + px]);
+                        let blended = if op >= 0.999 { col } else { dst.lerp(col, op) };
+                        strip_rgb[row_off + px] = blended.to_arr();
+                        if op >= 0.45 {
+                            strip_tags[row_off + px] = if col.max_component() > 1.0 {
+                                MaterialTag::Firefly as u8
+                            } else {
+                                MaterialTag::Solid as u8
+                            };
+                        }
+                    }
+                    None if !bg_transparent => {
+                        let sky = match &plan {
+                            FrameRenderPlan::Single(ctx) => {
+                                eval_color_sdf_sky(spec, ctx, px, py, inv_w, inv_h)
+                            }
+                            FrameRenderPlan::Dissolve { from, to, alpha } => {
+                                let sa = eval_color_sdf_sky(spec, from, px, py, inv_w, inv_h);
+                                let sb = eval_color_sdf_sky(spec, to, px, py, inv_w, inv_h);
+                                sa.lerp(sb, *alpha)
+                            }
+                        };
+                        let dst = Rgb::from_arr(strip_rgb[row_off + px]);
+                        strip_rgb[row_off + px] =
+                            if op >= 0.999 { sky } else { dst.lerp(sky, op) }.to_arr();
+                        if op >= 0.45 {
+                            strip_tags[row_off + px] = MaterialTag::Sky as u8;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,5 +1351,30 @@ mod tests {
             st1.advance(c1);
             st4.advance(c4);
         }
+    }
+
+    #[test]
+    fn color_sdf_3d_renders_rgb_emissive_and_matches_t1_t4() {
+        let src = r##"
+            pipeline color
+            render { width 160 height 90 fps 30 duration 2 loop true }
+            camera { path orbit pos 0 2 5 target 0 0.8 0 fov 55 radius 4.2 }
+            light { dir 0.5 0.8 -0.3 sky_top "#050b1f" sky_horizon "#1f345c" fog_color "#101c34" }
+            plane { y 0 color "#182438" pattern grid roughness 0.25 }
+            sphere { pos -0.9 1.0 0 radius 0.75 color "#ff3366" roughness 0.15 }
+            box { pos 0.9 1.0 0 size 1.1 1.1 1.1 round 0.1 color "#00e5ff" emissive 0.2 1.2 1.6 }
+        "##;
+        let spec = parse_scene(src).unwrap();
+        let accel = SceneAccel::compile(&spec);
+        let mut f1 = ColorFrame::new(160, 90);
+        let mut f4 = ColorFrame::new(160, 90);
+        render_color_sdf_into(&spec, &accel, 12, 1, false, 1.0, &mut f1);
+        render_color_sdf_into(&spec, &accel, 12, 4, false, 1.0, &mut f4);
+        assert_eq!(f1.sha256_srgb_hex(), f4.sha256_srgb_hex());
+        let has_vivid = f1
+            .rgb
+            .iter()
+            .any(|c| (c[0] - c[2]).abs() > 0.25 || c[1] > 1.0);
+        assert!(has_vivid, "expected saturated RGB + HDR emissive 3D pixels");
     }
 }

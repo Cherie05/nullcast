@@ -1,6 +1,9 @@
 use crate::dsl::{BiomeConfig, BiomeKind, CsgOp, SceneSpec};
 use crate::math::{Aabb, Vec3};
-use crate::sdf::{apply_csg, eval_biome, AnimTime, CompiledPrim, SdfHit};
+use crate::sdf::{
+    apply_csg, apply_csg_color, color_hit_for_biome, eval_biome, AnimTime, ColorSdfHit,
+    CompiledPrim, SdfHit,
+};
 
 /// Contiguous pre-order BVH node:
 /// - Internal node (`count == 0`): left child is `node_idx + 1`, right child is `second`.
@@ -144,16 +147,18 @@ impl FlatBvh {
 
     /// Exact minimum-distance SDF query across all bounded primitives in the BVH.
     /// Zero heap allocations; tracks tie-break order identically to sequential evaluation.
-    pub fn query(&self, p: Vec3, initial: SdfHit) -> SdfHit {
+    /// Find the closest bounded `Union` primitive in this BVH (shared core for 1-bit & color).
+    fn query_hit<'a>(&'a self, p: Vec3, initial_dist: f32) -> (f32, Option<&'a CompiledPrim>) {
         if self.nodes.is_empty() {
-            return initial;
+            return (initial_dist, None);
         }
 
-        let mut best = initial;
+        let mut best_dist = initial_dist;
+        let mut best_prim: Option<&'a CompiledPrim> = None;
         let mut best_orig_idx = u32::MAX;
         let root_d_sq = self.nodes[0].aabb.dist_sq_to_point(p);
-        if Self::can_prune(root_d_sq, best.dist) {
-            return best;
+        if Self::can_prune(root_d_sq, best_dist) {
+            return (best_dist, None);
         }
 
         let mut stack = [0usize; 64];
@@ -165,19 +170,19 @@ impl FlatBvh {
             let idx = stack[sp];
             let node = self.nodes[idx];
 
-            if Self::can_prune(node.aabb.dist_sq_to_point(p), best.dist) {
+            if Self::can_prune(node.aabb.dist_sq_to_point(p), best_dist) {
                 continue;
             }
 
             if node.count > 0 {
                 let start = node.second as usize;
                 let end = start + node.count as usize;
-                for &(prim, orig_idx) in &self.prims[start..end] {
+                for (prim, orig_idx) in &self.prims[start..end] {
                     let d = prim.eval_dist(p);
-                    if d < best.dist || (d == best.dist && orig_idx < best_orig_idx) {
-                        best.dist = d;
-                        best.albedo = prim.albedo;
-                        best_orig_idx = orig_idx;
+                    if d < best_dist || (d == best_dist && *orig_idx < best_orig_idx) {
+                        best_dist = d;
+                        best_prim = Some(prim);
+                        best_orig_idx = *orig_idx;
                     }
                 }
             } else {
@@ -186,8 +191,8 @@ impl FlatBvh {
                 let dl = self.nodes[left].aabb.dist_sq_to_point(p);
                 let dr = self.nodes[right].aabb.dist_sq_to_point(p);
 
-                let visit_l = !Self::can_prune(dl, best.dist);
-                let visit_r = !Self::can_prune(dr, best.dist);
+                let visit_l = !Self::can_prune(dl, best_dist);
+                let visit_r = !Self::can_prune(dr, best_dist);
 
                 if visit_l && visit_r {
                     // Push farther child first so nearer child is popped first.
@@ -209,7 +214,26 @@ impl FlatBvh {
             }
         }
 
-        best
+        (best_dist, best_prim)
+    }
+
+    pub fn query(&self, p: Vec3, initial: SdfHit) -> SdfHit {
+        let (dist, prim) = self.query_hit(p, initial.dist);
+        match prim {
+            Some(pr) => SdfHit {
+                dist,
+                albedo: pr.albedo,
+            },
+            None => initial,
+        }
+    }
+
+    pub fn query_color(&self, p: Vec3, initial: ColorSdfHit) -> ColorSdfHit {
+        let (dist, prim) = self.query_hit(p, initial.dist);
+        match prim {
+            Some(pr) => ColorSdfHit::from_prim(dist, pr),
+            None => initial,
+        }
     }
 }
 
@@ -311,6 +335,32 @@ impl SceneAccel {
         acc
     }
 
+    /// Evaluate full RGB/emissive material properties at a raymarch surface point `p`.
+    pub fn eval_color(&self, p: Vec3, anim: AnimTime) -> ColorSdfHit {
+        let mut acc = self.bvh.query_color(p, ColorSdfHit::FAR);
+
+        for prim in &self.unbounded_pre {
+            let d = prim.eval_dist(p);
+            if d < acc.dist {
+                acc = ColorSdfHit::from_prim(d, prim);
+            }
+        }
+
+        for prim in &self.csg_tail {
+            let d = prim.eval_dist(p);
+            acc = apply_csg_color(acc, d, prim);
+        }
+
+        if self.biome.kind != BiomeKind::None {
+            let b_hit = eval_biome(&self.biome, p, anim);
+            if b_hit.dist < acc.dist {
+                acc = color_hit_for_biome(self.biome.kind, b_hit);
+            }
+        }
+
+        acc
+    }
+
     /// Cheap vertical / cell-stepping hint for raymarching empty air above forest/monolith biomes.
     #[inline]
     pub fn ray_march_hint(&self, p: Vec3, dir: Vec3, sdf_step: f32) -> f32 {
@@ -397,6 +447,10 @@ mod tests {
                 op: CsgOp::Union,
                 repeat: Vec3::ZERO,
                 albedo: 0.3 + 0.7 * hash_to_unit_f32(hz),
+                color: crate::color::Rgb::WHITE,
+                emissive: crate::color::Rgb::BLACK,
+                roughness: 0.45,
+                pattern: crate::dsl::SurfacePattern::Solid,
             }));
         }
 

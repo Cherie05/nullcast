@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nullcast::accel::SceneAccel;
+use nullcast::assets::AssetBank;
 use nullcast::codec::{
     bake_scene_to_bvid_with, bake_scene_to_writer_with, inspect_bvid_file, inspect_bvid_stream,
     pack_diagnostic_bayer, sha256_file, write_pbm_p4, BvidReader, BvidStreamReader, Sha256,
@@ -22,7 +23,8 @@ use nullcast::ingest::{
     ingest_dir_to_path_or_stdout, ingest_stream_to_path_or_stdout, ingest_to_color_gif,
     ingest_to_live_color, IngestConfig, IngestFilter,
 };
-use nullcast::layers::{render_color_frame, ColorRenderScratch};
+use nullcast::layers::{render_color_frame_with, ColorRenderScratch};
+use nullcast::png::{write_color_frame_png, write_onebit_png};
 use nullcast::present::{
     detect_sync_support, restore_stty_if_saved, spawn_input_listener, FramePacer, InputEvent,
     Presenter, RawInputGuard, TerminalGuard,
@@ -42,12 +44,14 @@ enum Command {
         mode: Option<PresentMode>,
         sync: SyncMode,
         overrides: CliOverrides,
+        asset_dir: Option<PathBuf>,
     },
     Watch {
         scene: PathBuf,
         mode: Option<PresentMode>,
         sync: SyncMode,
         overrides: CliOverrides,
+        asset_dir: Option<PathBuf>,
     },
     Bake {
         scene: PathBuf,
@@ -67,6 +71,10 @@ enum Command {
         scale: u32,
         loop_flag: bool,
         threads: Option<usize>,
+        frame: Option<u32>,
+        time: Option<f32>,
+        overrides: CliOverrides,
+        asset_dir: Option<PathBuf>,
     },
     Inspect {
         scene: PathBuf,
@@ -86,6 +94,18 @@ enum Command {
     },
     Bench {
         scene: PathBuf,
+        asset_dir: Option<PathBuf>,
+    },
+    Assets {
+        action: String,
+        target: Option<PathBuf>,
+        asset_dir: Option<PathBuf>,
+        tag: Option<String>,
+        query: Option<String>,
+    },
+    Mcp {
+        asset_dir: Option<PathBuf>,
+        out_dir: PathBuf,
     },
     Help,
 }
@@ -101,10 +121,13 @@ USAGE:
     nullcast bake <scene.bscene> -o <out.bvid|-> [--codec v2|v1] [--reproject on|off] [--threads|-t N] [--width W] [--height H] [--fps N]
     nullcast play <in.bvid|-> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--loop]
     nullcast ingest <frames_dir|-> [-o <out.bvid|out.gif|-> | --mode ascii-rgb|half|kitty] [--filter none|painterly] [--fps N] [--width W --height H] [--frames N] [--scale 1|2|3] [--sync auto|on|off] [--dither blue|bayer] [--codec v2|v1] [--hysteresis F] [--contrast F] [--raw-gray] [--loop]
-    nullcast export <in.bvid|scene.bscene> -o <out.gif|out.ppm|out.ansi|-> [--scale 1|2|3] [--loop] [--threads|-t N]
+    nullcast export <in.bvid|scene.bscene> -o <out.gif|out.png|out.ppm|out.ansi|-> [--scale 1|2|3] [--loop] [--frame N | --time T] [--width W --height H] [--threads|-t N] [--asset-dir <dir>]
+    nullcast assets list [--tag <tag>] [--query <q>] [--asset-dir <dir>]
+    nullcast assets verify [<dir>]
+    nullcast mcp [--asset-dir <dir>] [--out-dir <dir>]
     nullcast inspect <scene.bscene> --frame F --out-dir <dir>
     nullcast inspect-bvid <in.bvid|->
-    nullcast bench <scene.bscene>
+    nullcast bench <scene.bscene> [--asset-dir <dir>]
 "
     );
 }
@@ -142,10 +165,15 @@ fn parse_bool_flag(flag: &str, val: Option<String>) -> Result<bool> {
     }
 }
 
-fn parse_live_like_args<I>(
-    sub: &str,
-    mut args: I,
-) -> Result<(PathBuf, Option<PresentMode>, SyncMode, CliOverrides)>
+struct LiveLikeArgs {
+    scene: PathBuf,
+    mode: Option<PresentMode>,
+    sync: SyncMode,
+    overrides: CliOverrides,
+    asset_dir: Option<PathBuf>,
+}
+
+fn parse_live_like_args<I>(sub: &str, mut args: I) -> Result<LiveLikeArgs>
 where
     I: Iterator<Item = String>,
 {
@@ -153,6 +181,7 @@ where
     let mut mode: Option<PresentMode> = None;
     let mut sync = SyncMode::Auto;
     let mut overrides = CliOverrides::default();
+    let mut asset_dir: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -174,6 +203,9 @@ where
             "--fps" => overrides.fps = Some(parse_u32_arg("--fps", args.next())?),
             "--width" => overrides.width = Some(parse_u32_arg("--width", args.next())?),
             "--height" => overrides.height = Some(parse_u32_arg("--height", args.next())?),
+            "--asset-dir" => {
+                asset_dir = Some(PathBuf::from(parse_string_arg("--asset-dir", args.next())?));
+            }
             _ if arg.starts_with('-') => {
                 return Err(Error::Cli(format!("unknown flag '{arg}' for {sub}")));
             }
@@ -187,7 +219,13 @@ where
     }
 
     let scene = scene.ok_or_else(|| Error::Cli(format!("{sub} requires <scene.bscene>")))?;
-    Ok((scene, mode, sync, overrides))
+    Ok(LiveLikeArgs {
+        scene,
+        mode,
+        sync,
+        overrides,
+        asset_dir,
+    })
 }
 
 fn parse_args<I>(mut args: I) -> Result<Command>
@@ -201,21 +239,23 @@ where
     match sub.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "live" => {
-            let (scene, mode, sync, overrides) = parse_live_like_args("live", args)?;
+            let parsed = parse_live_like_args("live", args)?;
             Ok(Command::Live {
-                scene,
-                mode,
-                sync,
-                overrides,
+                scene: parsed.scene,
+                mode: parsed.mode,
+                sync: parsed.sync,
+                overrides: parsed.overrides,
+                asset_dir: parsed.asset_dir,
             })
         }
         "watch" => {
-            let (scene, mode, sync, overrides) = parse_live_like_args("watch", args)?;
+            let parsed = parse_live_like_args("watch", args)?;
             Ok(Command::Watch {
-                scene,
-                mode,
-                sync,
-                overrides,
+                scene: parsed.scene,
+                mode: parsed.mode,
+                sync: parsed.sync,
+                overrides: parsed.overrides,
+                asset_dir: parsed.asset_dir,
             })
         }
         "bake" => {
@@ -415,6 +455,10 @@ where
             let mut scale = 1u32;
             let mut loop_flag = false;
             let mut threads: Option<usize> = None;
+            let mut frame: Option<u32> = None;
+            let mut time: Option<f32> = None;
+            let mut overrides = CliOverrides::default();
+            let mut asset_dir: Option<PathBuf> = None;
 
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -425,6 +469,15 @@ where
                     "--loop" => loop_flag = true,
                     "--threads" | "-t" => {
                         threads = Some(parse_usize_arg(&arg, args.next())?);
+                    }
+                    "--frame" => frame = Some(parse_u32_arg("--frame", args.next())?),
+                    "--time" => time = Some(parse_f32_arg("--time", args.next())?),
+                    "--width" => overrides.width = Some(parse_u32_arg("--width", args.next())?),
+                    "--height" => overrides.height = Some(parse_u32_arg("--height", args.next())?),
+                    "--fps" => overrides.fps = Some(parse_u32_arg("--fps", args.next())?),
+                    "--asset-dir" => {
+                        asset_dir =
+                            Some(PathBuf::from(parse_string_arg("--asset-dir", args.next())?));
                     }
                     _ if arg.starts_with('-') => {
                         return Err(Error::Cli(format!("unknown flag '{arg}' for export")));
@@ -440,13 +493,18 @@ where
 
             let input =
                 input.ok_or_else(|| Error::Cli("export requires <in.bvid|scene.bscene>".into()))?;
-            let out = out.ok_or_else(|| Error::Cli("export requires -o <out.gif>".into()))?;
+            let out =
+                out.ok_or_else(|| Error::Cli("export requires -o <out.gif|out.png|...>".into()))?;
             Ok(Command::Export {
                 input,
                 out,
                 scale,
                 loop_flag,
                 threads,
+                frame,
+                time,
+                overrides,
+                asset_dir,
             })
         }
         "inspect" => {
@@ -500,17 +558,85 @@ where
         }
         "bench" => {
             let mut scene: Option<PathBuf> = None;
-            for arg in args {
-                if arg.starts_with('-') {
-                    return Err(Error::Cli(format!("unknown flag '{arg}' for bench")));
+            let mut asset_dir: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--asset-dir" => {
+                        asset_dir =
+                            Some(PathBuf::from(parse_string_arg("--asset-dir", args.next())?));
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(Error::Cli(format!("unknown flag '{arg}' for bench")));
+                    }
+                    _ => {
+                        if scene.is_some() {
+                            return Err(Error::Cli(format!("unexpected positional arg '{arg}'")));
+                        }
+                        scene = Some(PathBuf::from(arg));
+                    }
                 }
-                if scene.is_some() {
-                    return Err(Error::Cli(format!("unexpected positional arg '{arg}'")));
-                }
-                scene = Some(PathBuf::from(arg));
             }
             let scene = scene.ok_or_else(|| Error::Cli("bench requires <scene.bscene>".into()))?;
-            Ok(Command::Bench { scene })
+            Ok(Command::Bench { scene, asset_dir })
+        }
+        "assets" => {
+            let action = args
+                .next()
+                .ok_or_else(|| Error::Cli("assets requires subcommand (list|verify)".into()))?;
+            if !matches!(action.as_str(), "list" | "verify") {
+                return Err(Error::Cli(format!(
+                    "unknown assets subcommand '{action}' (expected list|verify)"
+                )));
+            }
+            let mut target: Option<PathBuf> = None;
+            let mut asset_dir: Option<PathBuf> = None;
+            let mut tag: Option<String> = None;
+            let mut query: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--asset-dir" => {
+                        asset_dir =
+                            Some(PathBuf::from(parse_string_arg("--asset-dir", args.next())?));
+                    }
+                    "--tag" => tag = Some(parse_string_arg("--tag", args.next())?),
+                    "--query" => query = Some(parse_string_arg("--query", args.next())?),
+                    _ if arg.starts_with('-') => {
+                        return Err(Error::Cli(format!("unknown flag '{arg}' for assets")));
+                    }
+                    _ => {
+                        if target.is_some() {
+                            return Err(Error::Cli(format!("unexpected positional arg '{arg}'")));
+                        }
+                        target = Some(PathBuf::from(arg));
+                    }
+                }
+            }
+            Ok(Command::Assets {
+                action,
+                target,
+                asset_dir,
+                tag,
+                query,
+            })
+        }
+        "mcp" => {
+            let mut asset_dir: Option<PathBuf> = None;
+            let mut out_dir = PathBuf::from("nullcast_out");
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--asset-dir" => {
+                        asset_dir =
+                            Some(PathBuf::from(parse_string_arg("--asset-dir", args.next())?));
+                    }
+                    "--out-dir" => {
+                        out_dir = PathBuf::from(parse_string_arg("--out-dir", args.next())?);
+                    }
+                    _ => {
+                        return Err(Error::Cli(format!("unknown flag '{arg}' for mcp")));
+                    }
+                }
+            }
+            Ok(Command::Mcp { asset_dir, out_dir })
         }
         other => Err(Error::Cli(format!("unknown subcommand '{other}'"))),
     }
@@ -650,8 +776,10 @@ fn run_live_or_watch(
     explicit_mode: Option<PresentMode>,
     sync_mode: SyncMode,
     overrides: CliOverrides,
+    asset_dir: Option<PathBuf>,
     hot_reload: bool,
 ) -> Result<()> {
+    let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
     let mut reloader = HotReloader::new(scene_path, overrides.clone())?;
     let mut spec = reloader.active_spec.clone();
     let threads = resolve_thread_count(overrides.threads);
@@ -813,7 +941,7 @@ fn run_live_or_watch(
             if !paused || need_render || !have_frame {
                 if is_color {
                     let cs = color_scratch.as_mut().expect("color scratch");
-                    render_color_frame(&spec, frame, threads, cs);
+                    render_color_frame_with(&spec, frame, threads, cs, &|id| assets.get_sprite(id));
                 } else {
                     let a = accel.as_ref().expect("1bit accel");
                     let t = temporal.as_mut().expect("1bit temporal");
@@ -939,13 +1067,15 @@ fn run(cmd: Command) -> Result<()> {
             mode,
             sync,
             overrides,
-        } => run_live_or_watch(scene, mode, sync, overrides, false),
+            asset_dir,
+        } => run_live_or_watch(scene, mode, sync, overrides, asset_dir, false),
         Command::Watch {
             scene,
             mode,
             sync,
             overrides,
-        } => run_live_or_watch(scene, mode, sync, overrides, true),
+            asset_dir,
+        } => run_live_or_watch(scene, mode, sync, overrides, asset_dir, true),
         Command::Bake {
             scene,
             out,
@@ -1180,6 +1310,10 @@ fn run(cmd: Command) -> Result<()> {
             scale,
             loop_flag,
             threads,
+            frame,
+            time,
+            overrides,
+            asset_dir,
         } => {
             let to_stdout = out.as_os_str() == "-";
             if !to_stdout {
@@ -1190,6 +1324,10 @@ fn run(cmd: Command) -> Result<()> {
                     "export --scale must be 1, 2, or 3 (got {scale})"
                 )));
             }
+            let is_png = out
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
             let is_ppm = to_stdout
                 || out
                     .extension()
@@ -1200,6 +1338,90 @@ fn run(cmd: Command) -> Result<()> {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("ansi"));
             let t0 = Instant::now();
+
+            if is_png {
+                let (out_w, out_h, target_frame) = if is_bvid_input(&input) {
+                    let mut reader = BvidReader::open(&input)?;
+                    let h = reader.header;
+                    let target = if let Some(f) = frame {
+                        f.min(h.frame_count.saturating_sub(1))
+                    } else if let Some(sec) = time {
+                        ((sec.max(0.0) * h.fps as f32).round() as u32)
+                            .min(h.frame_count.saturating_sub(1))
+                    } else {
+                        0
+                    };
+                    let words = h.frame_words();
+                    let mut prev = vec![0u64; words];
+                    let mut curr = vec![0u64; words];
+                    for idx in 0..=target {
+                        if reader.next_frame(&mut curr, &prev)?.is_none() {
+                            return Err(Error::Codec(format!(
+                                "frame {idx} missing in {}",
+                                input.display()
+                            )));
+                        }
+                        if idx < target {
+                            std::mem::swap(&mut prev, &mut curr);
+                        }
+                    }
+                    let (ow, oh) = write_onebit_png(&curr, h.width, h.height, scale, &out)?;
+                    (ow, oh, target)
+                } else {
+                    let mut spec = load_scene_file(&input)?;
+                    spec.apply_overrides(&overrides)?;
+                    let workers = resolve_thread_count(threads);
+                    let fc = spec.frame_count();
+                    let target = if let Some(f) = frame {
+                        f.min(fc.saturating_sub(1))
+                    } else if let Some(sec) = time {
+                        ((sec.max(0.0) * spec.render.fps as f32).round() as u32)
+                            .min(fc.saturating_sub(1))
+                    } else {
+                        0
+                    };
+                    let (ow, oh) = if spec.render.pipeline == PipelineKind::Color {
+                        let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
+                        let mut scratch =
+                            ColorRenderScratch::new(spec.render.width, spec.render.height);
+                        render_color_frame_with(&spec, target, workers, &mut scratch, &|id| {
+                            assets.get_sprite(id)
+                        });
+                        write_color_frame_png(&scratch.frame, &out, scale)?
+                    } else {
+                        let accel = SceneAccel::compile(&spec);
+                        let mut temporal =
+                            TemporalState::new(spec.render.width, spec.render.height);
+                        for f in 0..=target {
+                            let cam =
+                                render_temporal_frame(&spec, &accel, f, workers, &mut temporal);
+                            if f < target {
+                                temporal.advance(cam);
+                            }
+                        }
+                        write_onebit_png(
+                            &temporal.curr_bits,
+                            spec.render.width,
+                            spec.render.height,
+                            scale,
+                            &out,
+                        )?
+                    };
+                    (ow, oh, target)
+                };
+                let size = fs::metadata(&out)?.len();
+                println!(
+                    "exported {} -> {} ({}x{}, frame {}, {} bytes in {:.2} ms)",
+                    input.display(),
+                    out.display(),
+                    out_w,
+                    out_h,
+                    target_frame,
+                    size,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                return Ok(());
+            }
 
             if is_ppm || is_ansi {
                 let mut rgb_buf = Vec::new();
@@ -1238,20 +1460,24 @@ fn run(cmd: Command) -> Result<()> {
                     }
                     (h.width * scale, h.height * scale, h.frame_count)
                 } else {
-                    let spec = load_scene_file(&input)?;
+                    let mut spec = load_scene_file(&input)?;
+                    spec.apply_overrides(&overrides)?;
                     let workers = resolve_thread_count(threads);
                     let fc = spec.frame_count();
                     let w = spec.render.width;
                     let h = spec.render.height;
 
                     if spec.render.pipeline == PipelineKind::Color {
+                        let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
                         let mut scratch = ColorRenderScratch::new(w, h);
                         let mut presenter = is_ansi.then(|| {
                             Presenter::new_with_sync(w, h, PresentMode::AsciiRgb, true)
                         });
                         rgb_buf.resize((w as usize) * (h as usize) * 3, 0);
                         for frame in 0..fc {
-                            render_color_frame(&spec, frame, workers, &mut scratch);
+                            render_color_frame_with(&spec, frame, workers, &mut scratch, &|id| {
+                                assets.get_sprite(id)
+                            });
                             if let Some(p) = presenter.as_mut() {
                                 writer.write_all(p.encode_color_frame(&scratch.frame))?;
                             } else {
@@ -1343,12 +1569,14 @@ fn run(cmd: Command) -> Result<()> {
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
             } else {
-                let spec = load_scene_file(&input)?;
+                let mut spec = load_scene_file(&input)?;
+                spec.apply_overrides(&overrides)?;
                 let workers = resolve_thread_count(threads);
                 let fc = spec.frame_count();
                 let looping = loop_flag || spec.render.looping;
 
                 if spec.render.pipeline == PipelineKind::Color {
+                    let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
                     let mut scratch =
                         ColorRenderScratch::new(spec.render.width, spec.render.height);
                     let mut gif = GifColorWriter::create(
@@ -1360,7 +1588,9 @@ fn run(cmd: Command) -> Result<()> {
                         looping,
                     )?;
                     for frame in 0..fc {
-                        render_color_frame(&spec, frame, workers, &mut scratch);
+                        render_color_frame_with(&spec, frame, workers, &mut scratch, &|id| {
+                            assets.get_sprite(id)
+                        });
                         gif.write_color_frame(&scratch.frame)?;
                     }
                     gif.finish()?;
@@ -1563,13 +1793,14 @@ fn run(cmd: Command) -> Result<()> {
             }
             Ok(())
         }
-        Command::Bench { scene } => {
+        Command::Bench { scene, asset_dir } => {
             let spec = load_scene_file(&scene)?;
             let threads = resolve_thread_count(None);
             let frame_count = spec.frame_count();
             let sample_frames = frame_count.min(60);
 
             if spec.render.pipeline == PipelineKind::Color {
+                let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
                 let mut scratch = ColorRenderScratch::new(spec.render.width, spec.render.height);
                 let mut presenter =
                     Presenter::new(spec.render.width, spec.render.height, PresentMode::AsciiRgb);
@@ -1577,7 +1808,9 @@ fn run(cmd: Command) -> Result<()> {
 
                 let live_t0 = Instant::now();
                 for frame in 0..sample_frames {
-                    render_color_frame(&spec, frame, threads, &mut scratch);
+                    render_color_frame_with(&spec, frame, threads, &mut scratch, &|id| {
+                        assets.get_sprite(id)
+                    });
                     ascii_bytes_total += presenter.encode_color_frame(&scratch.frame).len() as u64;
                 }
                 let live_us =
@@ -1587,7 +1820,9 @@ fn run(cmd: Command) -> Result<()> {
                 let mut h1 = Sha256::new();
                 let t1_start = Instant::now();
                 for frame in 0..frame_count {
-                    render_color_frame(&spec, frame, 1, &mut scratch);
+                    render_color_frame_with(&spec, frame, 1, &mut scratch, &|id| {
+                        assets.get_sprite(id)
+                    });
                     h1.update(scratch.frame.sha256_srgb_hex().as_bytes());
                 }
                 let t1_ms = t1_start.elapsed().as_secs_f64() * 1000.0;
@@ -1595,7 +1830,9 @@ fn run(cmd: Command) -> Result<()> {
                 let mut h4 = Sha256::new();
                 let t4_start = Instant::now();
                 for frame in 0..frame_count {
-                    render_color_frame(&spec, frame, 4, &mut scratch);
+                    render_color_frame_with(&spec, frame, 4, &mut scratch, &|id| {
+                        assets.get_sprite(id)
+                    });
                     h4.update(scratch.frame.sha256_srgb_hex().as_bytes());
                 }
                 let t4_ms = t4_start.elapsed().as_secs_f64() * 1000.0;
@@ -1721,6 +1958,54 @@ fn run(cmd: Command) -> Result<()> {
             let _ = fs::remove_dir_all(&tmp_dir);
             result
         }
+        Command::Assets {
+            action,
+            target,
+            asset_dir,
+            tag,
+            query,
+        } => {
+            match action.as_str() {
+                "list" => {
+                    let bank = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
+                    let hits = bank.search_sprites(query.as_deref(), tag.as_deref(), 200);
+                    println!(
+                        "sprites ({} shown / {} total), palettes ({}), templates ({}):",
+                        hits.len(),
+                        bank.sprites.len(),
+                        bank.palettes.len(),
+                        bank.templates.len()
+                    );
+                    for s in hits {
+                        println!(
+                            "  {:<18} {:>3}x{:<3} [{:<6}] tags={} — {}",
+                            s.id,
+                            s.sprite.width,
+                            s.sprite.height,
+                            s.kind,
+                            s.tags.join(","),
+                            s.description
+                        );
+                    }
+                    Ok(())
+                }
+                "verify" => {
+                    let dir = target
+                        .or(asset_dir)
+                        .unwrap_or_else(|| PathBuf::from("assets_bank"));
+                    let mut bank = AssetBank::builtin();
+                    let n = bank.load_manifest_dir(&dir)?;
+                    println!("verified asset pack '{}': {} external assets valid", dir.display(), n);
+                    Ok(())
+                }
+                _ => unreachable!(),
+            }
+        }
+        Command::Mcp { asset_dir, out_dir } => {
+            validate_output_path(&out_dir)?;
+            let cfg = nullcast::mcp::McpConfig { asset_dir, out_dir };
+            nullcast::mcp::run_mcp_stdio(&cfg)
+        }
     }
 }
 
@@ -1791,6 +2076,28 @@ mod tests {
             Command::Export {
                 scale: 2,
                 loop_flag: true,
+                ..
+            }
+        ));
+
+        let export_png = parse_args(args(&[
+            "export",
+            "archive/scenes/v0.5/christmas_tree_12s.bscene",
+            "-o",
+            "tree.png",
+            "--time",
+            "2.5",
+            "--width",
+            "1280",
+            "--height",
+            "720",
+        ]))
+        .expect("parse export png");
+        assert!(matches!(
+            export_png,
+            Command::Export {
+                frame: None,
+                time: Some(_),
                 ..
             }
         ));
@@ -2053,5 +2360,57 @@ mod tests {
         assert!(reloader.last_error.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_assets_and_mcp_subcommands() {
+        let al = parse_args(args(&[
+            "assets",
+            "list",
+            "--tag",
+            "winter",
+            "--query",
+            "pine",
+            "--asset-dir",
+            "assets_bank",
+        ]))
+        .expect("parse assets list");
+        assert!(matches!(
+            al,
+            Command::Assets {
+                ref action,
+                tag: Some(_),
+                query: Some(_),
+                asset_dir: Some(_),
+                ..
+            } if action == "list"
+        ));
+
+        let av = parse_args(args(&["assets", "verify", "assets_bank"]))
+            .expect("parse assets verify");
+        assert!(matches!(
+            av,
+            Command::Assets {
+                ref action,
+                target: Some(_),
+                ..
+            } if action == "verify"
+        ));
+
+        let mcp = parse_args(args(&[
+            "mcp",
+            "--asset-dir",
+            "assets_bank",
+            "--out-dir",
+            "out_renders",
+        ]))
+        .expect("parse mcp");
+        assert!(matches!(
+            mcp,
+            Command::Mcp {
+                asset_dir: Some(_),
+                ref out_dir,
+            } if out_dir == Path::new("out_renders")
+        ));
     }
 }

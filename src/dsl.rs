@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Component, Path};
 
+use crate::color::{parse_hex_rgba_u8, BlendMode, MaterialTag, Rgb, SpriteAnchor, SpriteImage};
 use crate::math::Vec3;
 use crate::{CliOverrides, Error, Result};
 
@@ -13,6 +14,9 @@ pub const MAX_FRAMES: u32 = 18_000;
 pub const MAX_FPS: u32 = 240;
 pub const MAX_PRIMITIVES: usize = 4096;
 pub const MAX_SHOTS: usize = 256;
+pub const MAX_LAYERS: usize = 128;
+pub const MAX_STAMPS: usize = 128;
+pub const MAX_STAMP_DIM: usize = 128;
 pub const MAX_STEPS_LIMIT: u32 = 160;
 pub const MAX_SCENE_FILE_BYTES: usize = 1_048_576;
 
@@ -72,6 +76,16 @@ pub enum Shape {
     Plane { normal: Vec3, offset: f32 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfacePattern {
+    #[default]
+    Solid,
+    Checker,
+    Fbm,
+    Grid,
+    Rings,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrimitiveSpec {
     pub shape: Shape,
@@ -80,6 +94,10 @@ pub struct PrimitiveSpec {
     pub op: CsgOp,
     pub repeat: Vec3,
     pub albedo: f32,
+    pub color: Rgb,
+    pub emissive: Rgb,
+    pub roughness: f32,
+    pub pattern: SurfacePattern,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,6 +113,360 @@ pub enum ColorPreset {
     LakesideSeasons,
     WeatherWaterfall,
     ChristmasTree,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PatternKind {
+    #[default]
+    Checker,
+    Brick,
+    Wood,
+    Water,
+    Clouds,
+    Nebula,
+    Circuit,
+    Waves,
+    Plasma,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shape2dKind {
+    #[default]
+    Disc,
+    Rect,
+    Ring,
+    GlowDisc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayerParticleKind {
+    #[default]
+    Snow,
+    Rain,
+    Fireflies,
+    Leaves,
+    Sparks,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedStamp {
+    pub name: String,
+    pub sprite: SpriteImage,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkyLayer {
+    pub top: Rgb,
+    pub mid: Rgb,
+    pub horizon: Rgb,
+    pub stars: f32,
+    pub sun: Option<[f32; 2]>,
+    pub sun_size: f32,
+    pub sun_color: Rgb,
+    pub moon: Option<[f32; 2]>,
+    pub moon_size: f32,
+    pub moon_color: Rgb,
+    pub moon_crescent: f32,
+    pub aurora: f32,
+    pub aurora_color: Rgb,
+    pub seed: u32,
+    pub opacity: f32,
+}
+
+impl Default for SkyLayer {
+    fn default() -> Self {
+        Self {
+            top: Rgb::new(0.02, 0.04, 0.12),
+            mid: Rgb::new(0.08, 0.16, 0.34),
+            horizon: Rgb::new(0.32, 0.48, 0.68),
+            stars: 0.0,
+            sun: None,
+            sun_size: 0.06,
+            sun_color: Rgb::new(1.8, 1.35, 0.75),
+            moon: None,
+            moon_size: 0.045,
+            moon_color: Rgb::new(1.45, 1.62, 1.88),
+            moon_crescent: 0.35,
+            aurora: 0.0,
+            aurora_color: Rgb::new(0.18, 1.35, 0.78),
+            seed: 1337,
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RidgeLayer {
+    pub y: f32,
+    pub amp: f32,
+    pub freq: f32,
+    pub detail: f32,
+    pub scroll: f32,
+    pub color: Rgb,
+    pub ridge_color: Rgb,
+    pub fog: f32,
+    pub seed: u32,
+    pub opacity: f32,
+}
+
+impl Default for RidgeLayer {
+    fn default() -> Self {
+        Self {
+            y: 0.60,
+            amp: 0.14,
+            freq: 2.8,
+            detail: 0.35,
+            scroll: 0.0,
+            color: Rgb::new(0.06, 0.10, 0.18),
+            ridge_color: Rgb::new(0.24, 0.36, 0.52),
+            fog: 0.20,
+            seed: 707,
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundLayer {
+    pub y: f32,
+    pub color: Rgb,
+    pub rim_color: Rgb,
+    pub grass: f32,
+    pub grass_color: Rgb,
+    pub wind: f32,
+    pub snow: f32,
+    pub seed: u32,
+    pub opacity: f32,
+}
+
+impl Default for GroundLayer {
+    fn default() -> Self {
+        Self {
+            y: 0.66,
+            color: Rgb::new(0.05, 0.16, 0.07),
+            rim_color: Rgb::new(0.28, 0.55, 0.22),
+            grass: 0.5,
+            grass_color: Rgb::new(0.14, 0.48, 0.16),
+            wind: 0.5,
+            snow: 0.0,
+            seed: 901,
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternLayer {
+    pub kind: PatternKind,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub scale: f32,
+    pub speed: f32,
+    pub color_a: Rgb,
+    pub color_b: Rgb,
+    pub blend: BlendMode,
+    pub opacity: f32,
+    pub glow: f32,
+    pub seed: u32,
+}
+
+impl Default for PatternLayer {
+    fn default() -> Self {
+        Self {
+            kind: PatternKind::Checker,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            scale: 6.0,
+            speed: 1.0,
+            color_a: Rgb::new(0.06, 0.08, 0.14),
+            color_b: Rgb::new(0.22, 0.52, 0.85),
+            blend: BlendMode::Normal,
+            opacity: 1.0,
+            glow: 0.0,
+            seed: 42,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shape2dLayer {
+    pub kind: Shape2dKind,
+    pub x: f32,
+    pub y: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub color: Rgb,
+    pub glow: f32,
+    pub softness: f32,
+    pub thickness: f32,
+    pub blend: BlendMode,
+    pub opacity: f32,
+    pub bob_amp: f32,
+    pub bob_freq: f32,
+    pub sway_amp: f32,
+    pub sway_freq: f32,
+    pub phase_offset: f32,
+}
+
+impl Default for Shape2dLayer {
+    fn default() -> Self {
+        Self {
+            kind: Shape2dKind::Disc,
+            x: 0.5,
+            y: 0.5,
+            rx: 0.08,
+            ry: 0.08,
+            color: Rgb::new(1.0, 0.82, 0.42),
+            glow: 0.4,
+            softness: 0.25,
+            thickness: 0.18,
+            blend: BlendMode::Normal,
+            opacity: 1.0,
+            bob_amp: 0.0,
+            bob_freq: 1.0,
+            sway_amp: 0.0,
+            sway_freq: 1.0,
+            phase_offset: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpriteLayer {
+    pub asset: String,
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub raw_pixels: bool,
+    pub anchor: SpriteAnchor,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub tint: Rgb,
+    pub opacity: f32,
+    pub glow: f32,
+    pub epx: bool,
+    pub blend: BlendMode,
+    pub bob_amp: f32,
+    pub bob_freq: f32,
+    pub sway_amp: f32,
+    pub sway_freq: f32,
+    pub phase_offset: f32,
+}
+
+impl Default for SpriteLayer {
+    fn default() -> Self {
+        Self {
+            asset: String::new(),
+            x: 0.5,
+            y: 0.5,
+            scale: 1.0,
+            raw_pixels: false,
+            anchor: SpriteAnchor::BottomCenter,
+            flip_x: false,
+            flip_y: false,
+            tint: Rgb::WHITE,
+            opacity: 1.0,
+            glow: 0.0,
+            epx: false,
+            blend: BlendMode::Normal,
+            bob_amp: 0.0,
+            bob_freq: 1.0,
+            sway_amp: 0.0,
+            sway_freq: 1.0,
+            phase_offset: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaterMirrorLayer {
+    pub y: f32,
+    pub tint: Rgb,
+    pub darken: f32,
+    pub ripple_amp: f32,
+    pub ripple_freq: f32,
+    pub speed: f32,
+    pub glint: f32,
+    pub sun_x: f32,
+}
+
+impl Default for WaterMirrorLayer {
+    fn default() -> Self {
+        Self {
+            y: 0.64,
+            tint: Rgb::new(0.16, 0.34, 0.52),
+            darken: 0.72,
+            ripple_amp: 0.012,
+            ripple_freq: 42.0,
+            speed: 2.0,
+            glint: 0.65,
+            sun_x: 0.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticlesLayer {
+    pub kind: LayerParticleKind,
+    pub count: u32,
+    pub color: Rgb,
+    pub size: f32,
+    pub speed: f32,
+    pub wind: f32,
+    pub glow: f32,
+    pub y_min: f32,
+    pub y_max: f32,
+    pub seed: u32,
+}
+
+impl Default for ParticlesLayer {
+    fn default() -> Self {
+        Self {
+            kind: LayerParticleKind::Snow,
+            count: 96,
+            color: Rgb::new(1.1, 1.15, 1.25),
+            size: 1.0,
+            speed: 1.0,
+            wind: 0.25,
+            glow: 0.4,
+            y_min: 0.0,
+            y_max: 0.95,
+            seed: 2026,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sdf3dLayer {
+    pub opacity: f32,
+    pub bg_transparent: bool,
+}
+
+impl Default for Sdf3dLayer {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            bg_transparent: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayerSpec {
+    Sky(SkyLayer),
+    Ridge(RidgeLayer),
+    Ground(GroundLayer),
+    Pattern(PatternLayer),
+    Shape2d(Shape2dLayer),
+    Sprite(SpriteLayer),
+    WaterMirror(WaterMirrorLayer),
+    Particles(ParticlesLayer),
+    Sdf3d(Sdf3dLayer),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -209,6 +581,10 @@ pub struct LightConfig {
     pub shadow_softness: f32,
     pub ao_strength: f32,
     pub contrast: f32,
+    pub color: Rgb,
+    pub sky_top: Rgb,
+    pub sky_horizon: Rgb,
+    pub fog_color: Rgb,
 }
 
 impl Default for LightConfig {
@@ -221,6 +597,10 @@ impl Default for LightConfig {
             shadow_softness: 8.0,
             ao_strength: 0.45,
             contrast: 1.15,
+            color: Rgb::new(1.25, 1.15, 1.02),
+            sky_top: Rgb::new(0.03, 0.06, 0.16),
+            sky_horizon: Rgb::new(0.22, 0.34, 0.52),
+            fog_color: Rgb::new(0.14, 0.20, 0.30),
         }
     }
 }
@@ -254,10 +634,13 @@ impl Default for BiomeConfig {
 pub struct SceneSpec {
     pub render: RenderConfig,
     pub scene_preset: ColorPreset,
+    pub explicit_preset: bool,
     pub atmosphere: AtmosphereConfig,
     pub camera: CameraConfig,
     pub light: LightConfig,
     pub biome: BiomeConfig,
+    pub stamps: Vec<NamedStamp>,
+    pub layers: Vec<LayerSpec>,
     pub primitives: Vec<PrimitiveSpec>,
     pub shots: Vec<ShotSpec>,
 }
@@ -392,6 +775,10 @@ impl SceneSpec {
             || !l.ao_strength.is_finite()
             || !l.contrast.is_finite()
             || l.contrast <= 0.0
+            || !color_finite(l.color)
+            || !color_finite(l.sky_top)
+            || !color_finite(l.sky_horizon)
+            || !color_finite(l.fog_color)
         {
             return Err(Error::Validation("light configuration invalid".into()));
         }
@@ -466,8 +853,201 @@ impl SceneSpec {
             validate_camera(&s.camera)?;
         }
 
+        if self.stamps.len() > MAX_STAMPS {
+            return Err(Error::Validation(format!(
+                "stamp count {} exceeds hard cap {}",
+                self.stamps.len(),
+                MAX_STAMPS
+            )));
+        }
+        if self.layers.len() > MAX_LAYERS {
+            return Err(Error::Validation(format!(
+                "layer count {} exceeds hard cap {}",
+                self.layers.len(),
+                MAX_LAYERS
+            )));
+        }
+        for (idx, layer) in self.layers.iter().enumerate() {
+            validate_layer(idx, layer)?;
+        }
+
         Ok(())
     }
+}
+
+/// Reject empty refs, NUL bytes, leading `/` or `\`, and `..` parent traversal in asset refs.
+pub fn validate_asset_ref(raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        return Err(Error::Validation("asset reference cannot be empty".into()));
+    }
+    if raw.contains('\0') {
+        return Err(Error::Validation("asset reference contains NUL byte".into()));
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(Error::Validation(format!(
+            "absolute asset path '{raw}' is forbidden"
+        )));
+    }
+    for comp in Path::new(raw).components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(Error::Validation(format!(
+                "path traversal '..' is forbidden in asset ref '{raw}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn color_finite(c: Rgb) -> bool {
+    c.r.is_finite()
+        && c.g.is_finite()
+        && c.b.is_finite()
+        && c.r >= 0.0
+        && c.g >= 0.0
+        && c.b >= 0.0
+}
+
+fn validate_layer(idx: usize, layer: &LayerSpec) -> Result<()> {
+    match layer {
+        LayerSpec::Sky(s) => {
+            if !color_finite(s.top)
+                || !color_finite(s.mid)
+                || !color_finite(s.horizon)
+                || !color_finite(s.sun_color)
+                || !color_finite(s.moon_color)
+                || !color_finite(s.aurora_color)
+                || !s.stars.is_finite()
+                || !s.sun_size.is_finite()
+                || s.sun_size <= 0.0
+                || !s.moon_size.is_finite()
+                || s.moon_size <= 0.0
+                || !s.aurora.is_finite()
+                || !s.opacity.is_finite()
+            {
+                return Err(Error::Validation(format!("layer #{idx} sky invalid")));
+            }
+        }
+        LayerSpec::Ridge(r) => {
+            if !color_finite(r.color)
+                || !color_finite(r.ridge_color)
+                || !r.y.is_finite()
+                || !r.amp.is_finite()
+                || !r.freq.is_finite()
+                || !r.detail.is_finite()
+                || !r.scroll.is_finite()
+                || !r.fog.is_finite()
+                || !r.opacity.is_finite()
+            {
+                return Err(Error::Validation(format!("layer #{idx} ridge invalid")));
+            }
+        }
+        LayerSpec::Ground(g) => {
+            if !color_finite(g.color)
+                || !color_finite(g.rim_color)
+                || !color_finite(g.grass_color)
+                || !g.y.is_finite()
+                || !g.grass.is_finite()
+                || !g.wind.is_finite()
+                || !g.snow.is_finite()
+                || !g.opacity.is_finite()
+            {
+                return Err(Error::Validation(format!("layer #{idx} ground invalid")));
+            }
+        }
+        LayerSpec::Pattern(p) => {
+            if !color_finite(p.color_a)
+                || !color_finite(p.color_b)
+                || !p.x.is_finite()
+                || !p.y.is_finite()
+                || !p.w.is_finite()
+                || !p.h.is_finite()
+                || !p.scale.is_finite()
+                || p.scale <= 0.0
+                || !p.speed.is_finite()
+                || !p.opacity.is_finite()
+                || !p.glow.is_finite()
+            {
+                return Err(Error::Validation(format!("layer #{idx} pattern invalid")));
+            }
+        }
+        LayerSpec::Shape2d(s) => {
+            if !color_finite(s.color)
+                || !s.x.is_finite()
+                || !s.y.is_finite()
+                || !s.rx.is_finite()
+                || s.rx <= 0.0
+                || !s.ry.is_finite()
+                || s.ry <= 0.0
+                || !s.glow.is_finite()
+                || !s.softness.is_finite()
+                || !s.thickness.is_finite()
+                || !s.opacity.is_finite()
+                || !s.bob_amp.is_finite()
+                || !s.bob_freq.is_finite()
+                || !s.sway_amp.is_finite()
+                || !s.sway_freq.is_finite()
+                || !s.phase_offset.is_finite()
+            {
+                return Err(Error::Validation(format!("layer #{idx} shape2d invalid")));
+            }
+        }
+        LayerSpec::Sprite(s) => {
+            validate_asset_ref(&s.asset)?;
+            if !color_finite(s.tint)
+                || !s.x.is_finite()
+                || !s.y.is_finite()
+                || !s.scale.is_finite()
+                || s.scale <= 0.0
+                || !s.opacity.is_finite()
+                || !s.glow.is_finite()
+                || !s.bob_amp.is_finite()
+                || !s.bob_freq.is_finite()
+                || !s.sway_amp.is_finite()
+                || !s.sway_freq.is_finite()
+                || !s.phase_offset.is_finite()
+            {
+                return Err(Error::Validation(format!("layer #{idx} sprite invalid")));
+            }
+        }
+        LayerSpec::WaterMirror(w) => {
+            if !color_finite(w.tint)
+                || !w.y.is_finite()
+                || !(0.1..=0.95).contains(&w.y)
+                || !w.darken.is_finite()
+                || !w.ripple_amp.is_finite()
+                || !w.ripple_freq.is_finite()
+                || !w.speed.is_finite()
+                || !w.glint.is_finite()
+                || !w.sun_x.is_finite()
+            {
+                return Err(Error::Validation(format!(
+                    "layer #{idx} water_mirror invalid"
+                )));
+            }
+        }
+        LayerSpec::Particles(p) => {
+            if p.count > 1024
+                || !color_finite(p.color)
+                || !p.size.is_finite()
+                || p.size <= 0.0
+                || !p.speed.is_finite()
+                || !p.wind.is_finite()
+                || !p.glow.is_finite()
+                || !p.y_min.is_finite()
+                || !p.y_max.is_finite()
+            {
+                return Err(Error::Validation(format!(
+                    "layer #{idx} particles invalid"
+                )));
+            }
+        }
+        LayerSpec::Sdf3d(s) => {
+            if !s.opacity.is_finite() {
+                return Err(Error::Validation(format!("layer #{idx} sdf3d invalid")));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_camera(c: &CameraConfig) -> Result<()> {
@@ -505,6 +1085,10 @@ fn validate_primitive(idx: usize, p: &PrimitiveSpec) -> Result<()> {
         || !p.albedo.is_finite()
         || p.albedo < 0.0
         || p.albedo > 1.0
+        || !color_finite(p.color)
+        || !color_finite(p.emissive)
+        || !p.roughness.is_finite()
+        || !(0.02..=1.0).contains(&p.roughness)
     {
         return Err(Error::Validation(format!(
             "primitive #{idx} has invalid transform, repeat, or albedo"
@@ -620,6 +1204,7 @@ pub fn load_scene_file(path: &Path) -> Result<SceneSpec> {
 struct Token {
     line: usize,
     text: String,
+    quoted: bool,
 }
 
 fn tokenize(src: &str) -> Result<Vec<Token>> {
@@ -632,28 +1217,68 @@ fn tokenize(src: &str) -> Result<Vec<Token>> {
     let mut tokens = Vec::new();
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
-        // Strip `#` or `//` comments.
-        let mut line = raw_line;
-        if let Some(pos) = line.find('#') {
-            line = &line[..pos];
-        }
-        if let Some(pos) = line.find("//") {
-            line = &line[..pos];
-        }
-
+        let mut chars = raw_line.chars().peekable();
         let mut cur = String::new();
-        for ch in line.chars() {
+        let mut in_quote = false;
+
+        while let Some(ch) = chars.next() {
+            if in_quote {
+                match ch {
+                    '"' => {
+                        tokens.push(Token {
+                            line: line_no,
+                            text: std::mem::take(&mut cur),
+                            quoted: true,
+                        });
+                        in_quote = false;
+                    }
+                    '\\' => {
+                        let esc = chars.next().ok_or_else(|| Error::Parse {
+                            line: line_no,
+                            message: "trailing escape in quoted string".into(),
+                        })?;
+                        match esc {
+                            'n' => cur.push('\n'),
+                            't' => cur.push('\t'),
+                            '"' => cur.push('"'),
+                            '\\' => cur.push('\\'),
+                            other => cur.push(other),
+                        }
+                    }
+                    other => cur.push(other),
+                }
+                continue;
+            }
+
+            if ch == '#' {
+                break;
+            }
+            if ch == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
             match ch {
+                '"' => {
+                    if !cur.is_empty() {
+                        tokens.push(Token {
+                            line: line_no,
+                            text: std::mem::take(&mut cur),
+                            quoted: false,
+                        });
+                    }
+                    in_quote = true;
+                }
                 '{' | '}' => {
                     if !cur.is_empty() {
                         tokens.push(Token {
                             line: line_no,
                             text: std::mem::take(&mut cur),
+                            quoted: false,
                         });
                     }
                     tokens.push(Token {
                         line: line_no,
                         text: ch.to_string(),
+                        quoted: false,
                     });
                 }
                 '=' | ',' | ';' => {
@@ -661,6 +1286,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>> {
                         tokens.push(Token {
                             line: line_no,
                             text: std::mem::take(&mut cur),
+                            quoted: false,
                         });
                     }
                 }
@@ -669,16 +1295,24 @@ fn tokenize(src: &str) -> Result<Vec<Token>> {
                         tokens.push(Token {
                             line: line_no,
                             text: std::mem::take(&mut cur),
+                            quoted: false,
                         });
                     }
                 }
                 _ => cur.push(ch),
             }
         }
+        if in_quote {
+            return Err(Error::Parse {
+                line: line_no,
+                message: "unterminated quoted string".into(),
+            });
+        }
         if !cur.is_empty() {
             tokens.push(Token {
                 line: line_no,
                 text: cur,
+                quoted: false,
             });
         }
     }
@@ -774,6 +1408,64 @@ impl<'a> Cursor<'a> {
         let z = self.next_f32(ctx)?;
         Ok(Vec3::new(x, y, z))
     }
+
+    fn next_vec2(&mut self, ctx: &str) -> Result<[f32; 2]> {
+        let x = self.next_f32(ctx)?;
+        let y = self.next_f32(ctx)?;
+        Ok([x, y])
+    }
+
+    fn next_color(&mut self, ctx: &str) -> Result<Rgb> {
+        let first = self.next_ident(ctx)?;
+        if first.quoted || first.text.starts_with('#') || first.text.starts_with("0x") {
+            let trimmed = first.text.strip_prefix("0x").unwrap_or(&first.text);
+            return Rgb::from_hex(trimmed).ok_or_else(|| Error::Parse {
+                line: first.line,
+                message: format!("invalid hex color '{}' for {ctx}", first.text),
+            });
+        }
+        let r = first.text.parse::<f32>().map_err(|_| Error::Parse {
+            line: first.line,
+            message: format!("invalid color component '{}' for {ctx}", first.text),
+        })?;
+        let g = self.next_f32(ctx)?;
+        let b = self.next_f32(ctx)?;
+        if !r.is_finite() || r < 0.0 || g < 0.0 || b < 0.0 {
+            return Err(Error::Parse {
+                line: first.line,
+                message: format!("invalid color values for {ctx}"),
+            });
+        }
+        Ok(Rgb::new(r, g, b))
+    }
+
+    fn next_rgba_u8(&mut self, ctx: &str) -> Result<[u8; 4]> {
+        let first = self.next_ident(ctx)?;
+        if matches!(first.text.as_str(), "transparent" | "none" | "clear") {
+            return Ok([0, 0, 0, 0]);
+        }
+        if first.quoted || first.text.starts_with('#') || first.text.starts_with("0x") {
+            let trimmed = first.text.strip_prefix("0x").unwrap_or(&first.text);
+            return parse_hex_rgba_u8(trimmed).ok_or_else(|| Error::Parse {
+                line: first.line,
+                message: format!("invalid hex RGBA '{}' for {ctx}", first.text),
+            });
+        }
+        let r = first.text.parse::<f32>().map_err(|_| Error::Parse {
+            line: first.line,
+            message: format!("invalid color component '{}' for {ctx}", first.text),
+        })?;
+        let g = self.next_f32(ctx)?;
+        let b = self.next_f32(ctx)?;
+        if !r.is_finite() || r < 0.0 || g < 0.0 || b < 0.0 {
+            return Err(Error::Parse {
+                line: first.line,
+                message: format!("invalid negative color component for {ctx}"),
+            });
+        }
+        let s = Rgb::new(r, g, b).to_srgb_u8();
+        Ok([s[0], s[1], s[2], 255])
+    }
 }
 
 struct RawShot {
@@ -817,6 +1509,33 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
         }
         if block_name == "scene_preset" {
             spec.scene_preset = parse_preset_token(&mut cur, "scene_preset")?;
+            spec.explicit_preset = true;
+            continue;
+        }
+        if block_name == "stamp" {
+            if spec.stamps.len() >= MAX_STAMPS {
+                return Err(Error::Validation(format!(
+                    "stamp count exceeds hard cap {}",
+                    MAX_STAMPS
+                )));
+            }
+            let stamp_name = cur.next_ident("stamp name")?.text.clone();
+            cur.expect("{")?;
+            spec.stamps.push(parse_stamp_block(&stamp_name, block_line, &mut cur)?);
+            continue;
+        }
+        if block_name == "layer" {
+            if spec.layers.len() >= MAX_LAYERS {
+                return Err(Error::Validation(format!(
+                    "layer count {} exceeds hard cap {}",
+                    spec.layers.len(),
+                    MAX_LAYERS
+                )));
+            }
+            let layer_kind = cur.next_ident("layer kind")?.text.clone();
+            cur.expect("{")?;
+            spec.layers
+                .push(parse_layer_block(&layer_kind, block_line, &mut cur)?);
             continue;
         }
         if block_name == "shot" {
@@ -852,7 +1571,12 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
                     });
                 }
                 seen_atmosphere = true;
-                parse_atmosphere_block(&mut cur, &mut spec.atmosphere, &mut spec.scene_preset)?;
+                parse_atmosphere_block(
+                    &mut cur,
+                    &mut spec.atmosphere,
+                    &mut spec.scene_preset,
+                    &mut spec.explicit_preset,
+                )?;
             }
             "camera" => {
                 if seen_camera {
@@ -907,6 +1631,14 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
         if let Some(fov) = render_fov_override {
             spec.camera.fov = fov;
         }
+    }
+
+    if !spec.explicit_preset
+        && (!spec.layers.is_empty()
+            || (spec.render.pipeline == PipelineKind::Color
+                && (!spec.primitives.is_empty() || spec.biome.kind != BiomeKind::None)))
+    {
+        spec.scene_preset = ColorPreset::Custom;
     }
 
     for rs in raw_shots {
@@ -1045,10 +1777,11 @@ fn parse_preset_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<ColorPreset> {
         "lakeside_seasons" | "lakeside" => Ok(ColorPreset::LakesideSeasons),
         "weather_waterfall" | "waterfall" => Ok(ColorPreset::WeatherWaterfall),
         "christmas_tree" | "christmas" | "holiday_tree" => Ok(ColorPreset::ChristmasTree),
+        "custom" | "layers" => Ok(ColorPreset::Custom),
         other => Err(Error::Parse {
             line: t.line,
             message: format!(
-                "unknown scene_preset '{other}' (expected lakeside_seasons|weather_waterfall|christmas_tree)"
+                "unknown scene_preset '{other}' (expected lakeside_seasons|weather_waterfall|christmas_tree|custom)"
             ),
         }),
     }
@@ -1058,12 +1791,16 @@ fn parse_atmosphere_block(
     cur: &mut Cursor<'_>,
     a: &mut AtmosphereConfig,
     preset_out: &mut ColorPreset,
+    explicit_preset: &mut bool,
 ) -> Result<()> {
     loop {
         let tok = cur.next_ident("atmosphere field or '}'")?;
         match tok.text.as_str() {
             "}" => return Ok(()),
-            "preset" | "scene_preset" => *preset_out = parse_preset_token(cur, "atmosphere.preset")?,
+            "preset" | "scene_preset" => {
+                *preset_out = parse_preset_token(cur, "atmosphere.preset")?;
+                *explicit_preset = true;
+            }
             "bloom_threshold" => a.bloom_threshold = cur.next_f32("atmosphere.bloom_threshold")?,
             "bloom_strength" => a.bloom_strength = cur.next_f32("atmosphere.bloom_strength")?,
             "haze_strength" => a.haze_strength = cur.next_f32("atmosphere.haze_strength")?,
@@ -1193,6 +1930,10 @@ fn parse_light_block(cur: &mut Cursor<'_>, l: &mut LightConfig) -> Result<()> {
             "shadow_softness" => l.shadow_softness = cur.next_f32("light.shadow_softness")?,
             "ao_strength" => l.ao_strength = cur.next_f32("light.ao_strength")?,
             "contrast" => l.contrast = cur.next_f32("light.contrast")?,
+            "color" => l.color = cur.next_color("light.color")?,
+            "sky_top" => l.sky_top = cur.next_color("light.sky_top")?,
+            "sky_horizon" => l.sky_horizon = cur.next_color("light.sky_horizon")?,
+            "fog_color" => l.fog_color = cur.next_color("light.fog_color")?,
             other => {
                 return Err(Error::Parse {
                     line: tok.line,
@@ -1248,6 +1989,11 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
     let mut op = CsgOp::Union;
     let mut repeat = Vec3::ZERO;
     let mut albedo = 1.0f32;
+    let mut albedo_set = false;
+    let mut color: Option<Rgb> = None;
+    let mut emissive = Rgb::BLACK;
+    let mut roughness = 0.45f32;
+    let mut pattern = SurfacePattern::Solid;
 
     let mut radius = 1.0f32;
     let mut half_extents = Vec3::splat(0.5);
@@ -1266,7 +2012,31 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
             "pos" => pos = cur.next_vec3("primitive.pos")?,
             "rot" => rot_deg = cur.next_vec3("primitive.rot")?,
             "repeat" => repeat = cur.next_vec3("primitive.repeat")?,
-            "albedo" => albedo = cur.next_f32("primitive.albedo")?,
+            "albedo" => {
+                albedo = cur.next_f32("primitive.albedo")?;
+                albedo_set = true;
+            }
+            "color" => color = Some(cur.next_color("primitive.color")?),
+            "emissive" => emissive = cur.next_color("primitive.emissive")?,
+            "roughness" => roughness = cur.next_f32("primitive.roughness")?,
+            "pattern" => {
+                let pt = cur.next_ident("primitive.pattern")?;
+                pattern = match pt.text.as_str() {
+                    "solid" => SurfacePattern::Solid,
+                    "checker" => SurfacePattern::Checker,
+                    "fbm" => SurfacePattern::Fbm,
+                    "grid" => SurfacePattern::Grid,
+                    "rings" => SurfacePattern::Rings,
+                    other => {
+                        return Err(Error::Parse {
+                            line: pt.line,
+                            message: format!(
+                                "unknown pattern '{other}' (expected solid|checker|fbm|grid|rings)"
+                            ),
+                        });
+                    }
+                };
+            }
             "op" => {
                 let op_tok = cur.next_ident("primitive.op")?;
                 op = match op_tok.text.as_str() {
@@ -1364,14 +2134,455 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
         _ => unreachable!(),
     };
 
+    let final_albedo = if !albedo_set {
+        if let Some(c) = color {
+            c.luma().clamp(0.05, 1.0)
+        } else {
+            albedo
+        }
+    } else {
+        albedo
+    };
+    let final_color = color.unwrap_or_else(|| Rgb::splat(final_albedo));
+
     Ok(PrimitiveSpec {
         shape,
         pos,
         rot_deg,
         op,
         repeat,
-        albedo,
+        albedo: final_albedo,
+        color: final_color,
+        emissive,
+        roughness,
+        pattern,
     })
+}
+
+fn parse_material_tag_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<MaterialTag> {
+    let t = cur.next_ident(ctx)?;
+    match t.text.as_str() {
+        "sky" => Ok(MaterialTag::Sky),
+        "foliage" => Ok(MaterialTag::Foliage),
+        "wood" => Ok(MaterialTag::Wood),
+        "grass" => Ok(MaterialTag::Grass),
+        "water" => Ok(MaterialTag::Water),
+        "foam" => Ok(MaterialTag::Foam),
+        "rain" => Ok(MaterialTag::Rain),
+        "snow" => Ok(MaterialTag::Snow),
+        "firefly" => Ok(MaterialTag::Firefly),
+        "stone" => Ok(MaterialTag::Stone),
+        "solid" => Ok(MaterialTag::Solid),
+        other => Err(Error::Parse {
+            line: t.line,
+            message: format!("unknown material tag '{other}'"),
+        }),
+    }
+}
+
+fn parse_blend_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<BlendMode> {
+    let t = cur.next_ident(ctx)?;
+    match t.text.as_str() {
+        "normal" => Ok(BlendMode::Normal),
+        "add" => Ok(BlendMode::Add),
+        "multiply" | "mul" => Ok(BlendMode::Multiply),
+        "screen" => Ok(BlendMode::Screen),
+        other => Err(Error::Parse {
+            line: t.line,
+            message: format!("unknown blend mode '{other}' (expected normal|add|multiply|screen)"),
+        }),
+    }
+}
+
+fn parse_anchor_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<SpriteAnchor> {
+    let t = cur.next_ident(ctx)?;
+    match t.text.as_str() {
+        "center" => Ok(SpriteAnchor::Center),
+        "bottom_center" | "bottom" => Ok(SpriteAnchor::BottomCenter),
+        "top_left" | "topleft" => Ok(SpriteAnchor::TopLeft),
+        other => Err(Error::Parse {
+            line: t.line,
+            message: format!("unknown anchor '{other}' (expected center|bottom_center|top_left)"),
+        }),
+    }
+}
+
+fn parse_stamp_block(name: &str, block_line: usize, cur: &mut Cursor<'_>) -> Result<NamedStamp> {
+    if name.is_empty() {
+        return Err(Error::Parse {
+            line: block_line,
+            message: "stamp name cannot be empty".into(),
+        });
+    }
+    let mut tag = MaterialTag::Solid;
+    let mut palette: Vec<(char, [u8; 4])> = vec![('.', [0, 0, 0, 0]), (' ', [0, 0, 0, 0])];
+    let mut rows: Vec<String> = Vec::new();
+
+    loop {
+        let tok = cur.next_ident("stamp field or '}'")?;
+        match tok.text.as_str() {
+            "}" => break,
+            "tag" => tag = parse_material_tag_token(cur, "stamp.tag")?,
+            "map" | "char" | "key" => {
+                let ktok = cur.next_ident("stamp.map key")?;
+                let mut chars = ktok.text.chars();
+                let ch = chars.next().ok_or_else(|| Error::Parse {
+                    line: ktok.line,
+                    message: "stamp map character cannot be empty".into(),
+                })?;
+                if chars.next().is_some() {
+                    return Err(Error::Parse {
+                        line: ktok.line,
+                        message: format!("stamp map key '{}' must be a single character", ktok.text),
+                    });
+                }
+                let rgba = cur.next_rgba_u8("stamp.map color")?;
+                if let Some(slot) = palette.iter_mut().find(|(k, _)| *k == ch) {
+                    slot.1 = rgba;
+                } else {
+                    palette.push((ch, rgba));
+                }
+            }
+            "row" => {
+                if rows.len() >= MAX_STAMP_DIM {
+                    return Err(Error::Validation(format!(
+                        "stamp '{name}' exceeds max height {MAX_STAMP_DIM}"
+                    )));
+                }
+                let rtok = cur.next_ident("stamp.row string")?;
+                if rtok.text.chars().count() > MAX_STAMP_DIM {
+                    return Err(Error::Validation(format!(
+                        "stamp '{name}' row exceeds max width {MAX_STAMP_DIM}"
+                    )));
+                }
+                rows.push(rtok.text.clone());
+            }
+            other => {
+                return Err(Error::Parse {
+                    line: tok.line,
+                    message: format!("unknown field '{other}' in stamp block"),
+                });
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        return Err(Error::Parse {
+            line: block_line,
+            message: format!("stamp '{name}' must define at least one 'row'"),
+        });
+    }
+    let row_refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let sprite = SpriteImage::from_char_grid(&row_refs, &palette, tag);
+    Ok(NamedStamp {
+        name: name.to_string(),
+        sprite,
+    })
+}
+
+fn parse_layer_block(kind: &str, block_line: usize, cur: &mut Cursor<'_>) -> Result<LayerSpec> {
+    match kind {
+        "sky" => {
+            let mut l = SkyLayer::default();
+            loop {
+                let tok = cur.next_ident("sky field or '}'")?;
+                match tok.text.as_str() {
+                    "}" => return Ok(LayerSpec::Sky(l)),
+                    "top" => l.top = cur.next_color("sky.top")?,
+                    "mid" => l.mid = cur.next_color("sky.mid")?,
+                    "horizon" | "bottom" => l.horizon = cur.next_color("sky.horizon")?,
+                    "stars" => l.stars = cur.next_f32("sky.stars")?,
+                    "sun" => l.sun = Some(cur.next_vec2("sky.sun")?),
+                    "sun_size" => l.sun_size = cur.next_f32("sky.sun_size")?,
+                    "sun_color" => l.sun_color = cur.next_color("sky.sun_color")?,
+                    "moon" => l.moon = Some(cur.next_vec2("sky.moon")?),
+                    "moon_size" => l.moon_size = cur.next_f32("sky.moon_size")?,
+                    "moon_color" => l.moon_color = cur.next_color("sky.moon_color")?,
+                    "moon_crescent" => l.moon_crescent = cur.next_f32("sky.moon_crescent")?,
+                    "aurora" => l.aurora = cur.next_f32("sky.aurora")?,
+                    "aurora_color" => l.aurora_color = cur.next_color("sky.aurora_color")?,
+                    "seed" => l.seed = cur.next_u32("sky.seed")?,
+                    "opacity" => l.opacity = cur.next_f32("sky.opacity")?,
+                    other => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            message: format!("unknown field '{other}' in layer sky"),
+                        });
+                    }
+                }
+            }
+        }
+        "ridge" => {
+            let mut l = RidgeLayer::default();
+            loop {
+                let tok = cur.next_ident("ridge field or '}'")?;
+                match tok.text.as_str() {
+                    "}" => return Ok(LayerSpec::Ridge(l)),
+                    "y" => l.y = cur.next_f32("ridge.y")?,
+                    "amp" => l.amp = cur.next_f32("ridge.amp")?,
+                    "freq" => l.freq = cur.next_f32("ridge.freq")?,
+                    "detail" => l.detail = cur.next_f32("ridge.detail")?,
+                    "scroll" => l.scroll = cur.next_f32("ridge.scroll")?,
+                    "color" => l.color = cur.next_color("ridge.color")?,
+                    "ridge_color" | "rim" => l.ridge_color = cur.next_color("ridge.ridge_color")?,
+                    "fog" => l.fog = cur.next_f32("ridge.fog")?,
+                    "seed" => l.seed = cur.next_u32("ridge.seed")?,
+                    "opacity" => l.opacity = cur.next_f32("ridge.opacity")?,
+                    other => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            message: format!("unknown field '{other}' in layer ridge"),
+                        });
+                    }
+                }
+            }
+        }
+        "ground" => {
+            let mut l = GroundLayer::default();
+            loop {
+                let tok = cur.next_ident("ground field or '}'")?;
+                match tok.text.as_str() {
+                    "}" => return Ok(LayerSpec::Ground(l)),
+                    "y" => l.y = cur.next_f32("ground.y")?,
+                    "color" => l.color = cur.next_color("ground.color")?,
+                    "rim_color" | "rim" => l.rim_color = cur.next_color("ground.rim_color")?,
+                    "grass" => l.grass = cur.next_f32("ground.grass")?,
+                    "grass_color" => l.grass_color = cur.next_color("ground.grass_color")?,
+                    "wind" => l.wind = cur.next_f32("ground.wind")?,
+                    "snow" => l.snow = cur.next_f32("ground.snow")?,
+                    "seed" => l.seed = cur.next_u32("ground.seed")?,
+                    "opacity" => l.opacity = cur.next_f32("ground.opacity")?,
+                    other => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            message: format!("unknown field '{other}' in layer ground"),
+                        });
+                    }
+                }
+            }
+        }
+        "pattern" => {
+            let mut l = PatternLayer::default();
+            loop {
+                let tok = cur.next_ident("pattern field or '}'")?;
+                match tok.text.as_str() {
+                    "}" => return Ok(LayerSpec::Pattern(l)),
+                    "kind" => {
+                        let k = cur.next_ident("pattern.kind")?;
+                        l.kind = match k.text.as_str() {
+                            "checker" => PatternKind::Checker,
+                            "brick" => PatternKind::Brick,
+                            "wood" => PatternKind::Wood,
+                            "water" => PatternKind::Water,
+                            "clouds" => PatternKind::Clouds,
+                            "nebula" => PatternKind::Nebula,
+                            "circuit" => PatternKind::Circuit,
+                            "waves" => PatternKind::Waves,
+                            "plasma" => PatternKind::Plasma,
+                            other => {
+                                return Err(Error::Parse {
+                                    line: k.line,
+                                    message: format!("unknown pattern kind '{other}'"),
+                                });
+                            }
+                        };
+                    }
+                    "x" => l.x = cur.next_f32("pattern.x")?,
+                    "y" => l.y = cur.next_f32("pattern.y")?,
+                    "w" => l.w = cur.next_f32("pattern.w")?,
+                    "h" => l.h = cur.next_f32("pattern.h")?,
+                    "scale" => l.scale = cur.next_f32("pattern.scale")?,
+                    "speed" => l.speed = cur.next_f32("pattern.speed")?,
+                    "color_a" | "a" => l.color_a = cur.next_color("pattern.color_a")?,
+                    "color_b" | "b" => l.color_b = cur.next_color("pattern.color_b")?,
+                    "blend" => l.blend = parse_blend_token(cur, "pattern.blend")?,
+                    "opacity" => l.opacity = cur.next_f32("pattern.opacity")?,
+                    "glow" => l.glow = cur.next_f32("pattern.glow")?,
+                    "seed" => l.seed = cur.next_u32("pattern.seed")?,
+                    other => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            message: format!("unknown field '{other}' in layer pattern"),
+                        });
+                    }
+                }
+            }
+        }
+        "shape2d" => {
+            let mut l = Shape2dLayer::default();
+            loop {
+                let tok = cur.next_ident("shape2d field or '}'")?;
+                match tok.text.as_str() {
+                    "}" => return Ok(LayerSpec::Shape2d(l)),
+                    "kind" => {
+                        let k = cur.next_ident("shape2d.kind")?;
+                        l.kind = match k.text.as_str() {
+                            "disc" => Shape2dKind::Disc,
+                            "rect" => Shape2dKind::Rect,
+                            "ring" => Shape2dKind::Ring,
+                            "glow_disc" | "glow" => Shape2dKind::GlowDisc,
+                            other => {
+                                return Err(Error::Parse {
+                                    line: k.line,
+                                    message: format!("unknown shape2d kind '{other}'"),
+                                });
+                            }
+                        };
+                    }
+                    "x" => l.x = cur.next_f32("shape2d.x")?,
+                    "y" => l.y = cur.next_f32("shape2d.y")?,
+                    "rx" | "w" => l.rx = cur.next_f32("shape2d.rx")?,
+                    "ry" | "h" => l.ry = cur.next_f32("shape2d.ry")?,
+                    "r" => {
+                        let rad = cur.next_f32("shape2d.r")?;
+                        l.rx = rad;
+                        l.ry = rad;
+                    }
+                    "color" => l.color = cur.next_color("shape2d.color")?,
+                    "glow" => l.glow = cur.next_f32("shape2d.glow")?,
+                    "softness" => l.softness = cur.next_f32("shape2d.softness")?,
+                    "thickness" => l.thickness = cur.next_f32("shape2d.thickness")?,
+                    "blend" => l.blend = parse_blend_token(cur, "shape2d.blend")?,
+                    "opacity" => l.opacity = cur.next_f32("shape2d.opacity")?,
+                    "bob_amp" => l.bob_amp = cur.next_f32("shape2d.bob_amp")?,
+                    "bob_freq" => l.bob_freq = cur.next_f32("shape2d.bob_freq")?,
+                    "sway_amp" => l.sway_amp = cur.next_f32("shape2d.sway_amp")?,
+                    "sway_freq" => l.sway_freq = cur.next_f32("shape2d.sway_freq")?,
+                    "phase_offset" => l.phase_offset = cur.next_f32("shape2d.phase_offset")?,
+                    other => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            message: format!("unknown field '{other}' in layer shape2d"),
+                        });
+                    }
+                }
+            }
+        }
+        "sprite" => {
+            let mut l = SpriteLayer::default();
+            loop {
+                let tok = cur.next_ident("sprite field or '}'")?;
+                match tok.text.as_str() {
+                    "}" => {
+                        validate_asset_ref(&l.asset)?;
+                        return Ok(LayerSpec::Sprite(l));
+                    }
+                    "asset" | "name" | "id" => {
+                        l.asset = cur.next_ident("sprite.asset")?.text.clone();
+                    }
+                    "x" => l.x = cur.next_f32("sprite.x")?,
+                    "y" => l.y = cur.next_f32("sprite.y")?,
+                    "scale" => l.scale = cur.next_f32("sprite.scale")?,
+                    "raw_pixels" => l.raw_pixels = cur.next_bool("sprite.raw_pixels")?,
+                    "anchor" => l.anchor = parse_anchor_token(cur, "sprite.anchor")?,
+                    "flip_x" => l.flip_x = cur.next_bool("sprite.flip_x")?,
+                    "flip_y" => l.flip_y = cur.next_bool("sprite.flip_y")?,
+                    "tint" => l.tint = cur.next_color("sprite.tint")?,
+                    "opacity" => l.opacity = cur.next_f32("sprite.opacity")?,
+                    "glow" => l.glow = cur.next_f32("sprite.glow")?,
+                    "epx" => l.epx = cur.next_bool("sprite.epx")?,
+                    "blend" => l.blend = parse_blend_token(cur, "sprite.blend")?,
+                    "bob_amp" => l.bob_amp = cur.next_f32("sprite.bob_amp")?,
+                    "bob_freq" => l.bob_freq = cur.next_f32("sprite.bob_freq")?,
+                    "sway_amp" => l.sway_amp = cur.next_f32("sprite.sway_amp")?,
+                    "sway_freq" => l.sway_freq = cur.next_f32("sprite.sway_freq")?,
+                    "phase_offset" => l.phase_offset = cur.next_f32("sprite.phase_offset")?,
+                    other => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            message: format!("unknown field '{other}' in layer sprite"),
+                        });
+                    }
+                }
+            }
+        }
+        "water_mirror" => {
+            let mut l = WaterMirrorLayer::default();
+            loop {
+                let tok = cur.next_ident("water_mirror field or '}'")?;
+                match tok.text.as_str() {
+                    "}" => return Ok(LayerSpec::WaterMirror(l)),
+                    "y" => l.y = cur.next_f32("water_mirror.y")?,
+                    "tint" => l.tint = cur.next_color("water_mirror.tint")?,
+                    "darken" => l.darken = cur.next_f32("water_mirror.darken")?,
+                    "ripple_amp" => l.ripple_amp = cur.next_f32("water_mirror.ripple_amp")?,
+                    "ripple_freq" => l.ripple_freq = cur.next_f32("water_mirror.ripple_freq")?,
+                    "speed" => l.speed = cur.next_f32("water_mirror.speed")?,
+                    "glint" => l.glint = cur.next_f32("water_mirror.glint")?,
+                    "sun_x" => l.sun_x = cur.next_f32("water_mirror.sun_x")?,
+                    other => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            message: format!("unknown field '{other}' in layer water_mirror"),
+                        });
+                    }
+                }
+            }
+        }
+        "particles" => {
+            let mut l = ParticlesLayer::default();
+            loop {
+                let tok = cur.next_ident("particles field or '}'")?;
+                match tok.text.as_str() {
+                    "}" => return Ok(LayerSpec::Particles(l)),
+                    "kind" => {
+                        let k = cur.next_ident("particles.kind")?;
+                        l.kind = match k.text.as_str() {
+                            "snow" => LayerParticleKind::Snow,
+                            "rain" => LayerParticleKind::Rain,
+                            "fireflies" => LayerParticleKind::Fireflies,
+                            "leaves" => LayerParticleKind::Leaves,
+                            "sparks" => LayerParticleKind::Sparks,
+                            other => {
+                                return Err(Error::Parse {
+                                    line: k.line,
+                                    message: format!("unknown particle kind '{other}'"),
+                                });
+                            }
+                        };
+                    }
+                    "count" => l.count = cur.next_u32("particles.count")?,
+                    "color" => l.color = cur.next_color("particles.color")?,
+                    "size" => l.size = cur.next_f32("particles.size")?,
+                    "speed" => l.speed = cur.next_f32("particles.speed")?,
+                    "wind" => l.wind = cur.next_f32("particles.wind")?,
+                    "glow" => l.glow = cur.next_f32("particles.glow")?,
+                    "y_min" => l.y_min = cur.next_f32("particles.y_min")?,
+                    "y_max" => l.y_max = cur.next_f32("particles.y_max")?,
+                    "seed" => l.seed = cur.next_u32("particles.seed")?,
+                    other => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            message: format!("unknown field '{other}' in layer particles"),
+                        });
+                    }
+                }
+            }
+        }
+        "sdf3d" => {
+            let mut l = Sdf3dLayer::default();
+            loop {
+                let tok = cur.next_ident("sdf3d field or '}'")?;
+                match tok.text.as_str() {
+                    "}" => return Ok(LayerSpec::Sdf3d(l)),
+                    "opacity" => l.opacity = cur.next_f32("sdf3d.opacity")?,
+                    "bg_transparent" => l.bg_transparent = cur.next_bool("sdf3d.bg_transparent")?,
+                    other => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            message: format!("unknown field '{other}' in layer sdf3d"),
+                        });
+                    }
+                }
+            }
+        }
+        other => Err(Error::Parse {
+            line: block_line,
+            message: format!(
+                "unknown layer kind '{other}' (expected sky|ridge|ground|pattern|shape2d|sprite|water_mirror|particles|sdf3d)"
+            ),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -1556,9 +2767,12 @@ mod tests {
             "archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene",
             "archive/scenes/v0.4/citadel_short_film_12s.bscene",
             "archive/scenes/v0.4/kinetic_array_orbit_8s.bscene",
-            "scenes/v0.5/lakeside_seasons_24s.bscene",
-            "scenes/v0.5/weather_waterfall_20s.bscene",
-            "scenes/v0.5/christmas_tree_12s.bscene",
+            "archive/scenes/v0.5/lakeside_seasons_24s.bscene",
+            "archive/scenes/v0.5/weather_waterfall_20s.bscene",
+            "archive/scenes/v0.5/christmas_tree_12s.bscene",
+            "scenes/v0.7/cyberpunk_alley_4s.bscene",
+            "scenes/v0.7/cozy_village_6s.bscene",
+            "scenes/v0.7/neon_3d_orbit_6s.bscene",
         ] {
             let spec = load_scene_file(Path::new(name)).expect(name);
             assert!(spec.frame_count() >= 1);
@@ -1596,4 +2810,56 @@ mod tests {
         // color rejects odd width
         assert!(parse_scene("pipeline color\nrender { width 161 height 90 }").is_err());
     }
+
+    #[test]
+    fn parses_composable_layers_hex_colors_and_pixel_stamps() {
+        let src = r##"
+            pipeline color
+            render { width 160 height 90 fps 30 duration 4 loop true }
+            stamp spark_star {
+                tag firefly
+                map "." transparent
+                map "y" "#ffe066"
+                map "o" 1.0 0.4 0.1
+                row ".y."
+                row "yoy"
+                row ".y."
+            }
+            layer sky {
+                top "#060b1e"
+                mid "#15284c"
+                horizon "#ff7a45"
+                stars 0.5
+                moon 0.8 0.2
+                aurora 0.4
+            }
+            layer ridge { y 0.60 amp 0.14 color "#121828" ridge_color "#355070" }
+            layer ground { y 0.66 grass 0.7 grass_color "#227733" wind 0.6 }
+            layer pattern { kind nebula opacity 0.3 blend add scale 4.5 }
+            layer sprite {
+                asset spark_star
+                x 0.5 y 0.4 scale 2.0
+                anchor center
+                epx true
+                glow 0.8
+            }
+            layer water_mirror { y 0.68 ripple_amp 0.015 speed 2.0 glint 0.8 sun_x 0.8 }
+            layer particles { kind fireflies count 24 glow 1.2 }
+        "##;
+        let spec = parse_scene(src).expect("parse composable scene");
+        assert_eq!(spec.scene_preset, ColorPreset::Custom);
+        assert_eq!(spec.stamps.len(), 1);
+        assert_eq!(spec.stamps[0].sprite.width, 3);
+        assert_eq!(spec.stamps[0].sprite.height, 3);
+        assert_eq!(spec.layers.len(), 7);
+
+        // Traversal inside sprite asset name is forbidden.
+        assert!(parse_scene(
+            r#"pipeline color
+               render { width 160 height 90 }
+               layer sprite { asset "../secret.ppm" }"#
+        )
+        .is_err());
+    }
 }
+

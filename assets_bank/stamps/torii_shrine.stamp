@@ -1,0 +1,15 @@
+tag wood
+map . transparent
+map r #dc2626
+map k #991b1b
+map d #1e293b
+map g #fbbf24
+row .ddddddddddddd.
+row rrrrrrrrrrrrrrr
+row ..k..g...g..k..
+row .rrrrrrrrrrrrr.
+row ...r.......r...
+row ...k.......k...
+row ...r.......r...
+row ...k.......k...
+row ..dd.......dd..

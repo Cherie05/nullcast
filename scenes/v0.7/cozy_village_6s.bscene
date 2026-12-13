@@ -1,0 +1,116 @@
+# Cozy Winter Village — Built-in Stamps + assets_bank Manifest + Reflections (6s Loop)
+pipeline color
+scene_preset custom
+
+render {
+    width 160
+    height 90
+    fps 30
+    duration 6.0
+    loop true
+}
+
+atmosphere {
+    bloom_threshold 0.60
+    bloom_strength 0.95
+    haze_strength 0.12
+}
+
+layer sky {
+    top "#030816"
+    mid "#0c1f3d"
+    horizon "#1f456e"
+    stars 0.75
+    aurora 0.55
+    aurora_color "#2ee59d"
+    moon 0.80 0.19
+    moon_size 0.045
+    moon_crescent 0.35
+    seed 2026
+}
+
+layer ridge {
+    y 0.58
+    amp 0.16
+    freq 2.6
+    color "#0a1428"
+    ridge_color "#456e9c"
+    fog 0.22
+    seed 505
+}
+
+layer ground {
+    y 0.62
+    color "#8fb0cc"
+    rim_color "#eef6ff"
+    grass 0.0
+    snow 0.95
+}
+
+layer sprite {
+    asset pine_snow
+    x 0.12
+    y 0.62
+    scale 1.35
+    anchor bottom_center
+    epx true
+}
+
+layer sprite {
+    asset lantern_post
+    x 0.25
+    y 0.62
+    scale 1.15
+    anchor bottom_center
+    glow 1.10
+}
+
+layer sprite {
+    asset cottage_cozy
+    x 0.42
+    y 0.63
+    scale 1.35
+    anchor bottom_center
+    epx true
+    glow 0.45
+}
+
+layer sprite {
+    asset torii_shrine
+    x 0.66
+    y 0.63
+    scale 1.10
+    anchor bottom_center
+    epx true
+}
+
+layer sprite {
+    asset pine_snow
+    x 0.84
+    y 0.62
+    scale 1.50
+    anchor bottom_center
+    epx true
+}
+
+layer water_mirror {
+    y 0.64
+    tint "#0b2238"
+    darken 0.72
+    ripple_amp 0.011
+    ripple_freq 24.0
+    speed 1.0
+    glint 0.60
+    sun_x 0.80
+}
+
+layer particles {
+    kind snow
+    count 120
+    speed 1.0
+    wind 0.35
+    size 1.0
+    color "#eef6ff"
+    glow 0.35
+    seed 2027
+}

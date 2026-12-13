@@ -297,6 +297,111 @@ fn read_netpbm_header_with_mode<R: Read>(
     }))
 }
 
+/// Load a single Netpbm (`P5` grayscale or `P6` RGB) image into dense sRGB `[u8; 4]` RGBA pixels.
+/// Accepts arbitrary bounded positive sprite dimensions (`1..=MAX_WIDTH`, `1..=MAX_HEIGHT`).
+pub fn load_netpbm_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let Some(magic) = read_netpbm_token(&mut reader)? else {
+        return Err(Error::Codec(format!("empty Netpbm file {}", path.display())));
+    };
+    let kind = match magic.as_str() {
+        "P5" => NetpbmKind::P5Gray,
+        "P6" => NetpbmKind::P6Rgb,
+        _ => {
+            return Err(Error::Codec(format!(
+                "unsupported Netpbm magic '{magic}' (expected P5 or P6)"
+            )));
+        }
+    };
+    let w_tok = read_netpbm_token(&mut reader)?
+        .ok_or_else(|| Error::Codec("truncated Netpbm header (missing width)".into()))?;
+    let h_tok = read_netpbm_token(&mut reader)?
+        .ok_or_else(|| Error::Codec("truncated Netpbm header (missing height)".into()))?;
+    let mv_tok = read_netpbm_token(&mut reader)?
+        .ok_or_else(|| Error::Codec("truncated Netpbm header (missing maxval)".into()))?;
+
+    let width = w_tok
+        .parse::<u32>()
+        .map_err(|_| Error::Codec(format!("invalid Netpbm width '{w_tok}'")))?;
+    let height = h_tok
+        .parse::<u32>()
+        .map_err(|_| Error::Codec(format!("invalid Netpbm height '{h_tok}'")))?;
+    let maxval = mv_tok
+        .parse::<u32>()
+        .map_err(|_| Error::Codec(format!("invalid Netpbm maxval '{mv_tok}'")))?;
+
+    if width == 0
+        || height == 0
+        || width > MAX_WIDTH
+        || height > MAX_HEIGHT
+        || (width as u64) * (height as u64) > MAX_PIXELS
+    {
+        return Err(Error::Codec(format!(
+            "Netpbm dimensions {width}x{height} out of safe bounds"
+        )));
+    }
+    if maxval == 0 || maxval > 65535 {
+        return Err(Error::Codec(format!("invalid Netpbm maxval {maxval}")));
+    }
+
+    let pixels = (width as usize) * (height as usize);
+    let channels = match kind {
+        NetpbmKind::P5Gray => 1usize,
+        NetpbmKind::P6Rgb => 3usize,
+    };
+    let sample_bytes = if maxval > 255 { 2usize } else { 1usize };
+    let byte_len = pixels
+        .checked_mul(channels)
+        .and_then(|v| v.checked_mul(sample_bytes))
+        .ok_or_else(|| Error::Codec("Netpbm payload byte count overflow".into()))?;
+    let mut raw = vec![0u8; byte_len];
+    reader.read_exact(&mut raw)?;
+
+    let mut rgba = vec![255u8; pixels * 4];
+    let to_u8 = |v: u16| -> u8 {
+        if maxval == 255 {
+            v as u8
+        } else {
+            (((v as u32) * 255 + (maxval / 2)) / maxval).min(255) as u8
+        }
+    };
+    match (kind, sample_bytes) {
+        (NetpbmKind::P5Gray, 1) => {
+            for (i, &b) in raw.iter().enumerate() {
+                let g = to_u8(b as u16);
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 255]);
+            }
+        }
+        (NetpbmKind::P5Gray, 2) => {
+            for (i, &[hi, lo]) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let g = to_u8(u16::from_be_bytes([hi, lo]));
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 255]);
+            }
+        }
+        (NetpbmKind::P6Rgb, 1) => {
+            for (i, &[r, g, b]) in raw.as_chunks::<3>().0.iter().enumerate() {
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[
+                    to_u8(r as u16),
+                    to_u8(g as u16),
+                    to_u8(b as u16),
+                    255,
+                ]);
+            }
+        }
+        (NetpbmKind::P6Rgb, 2) => {
+            for (i, px) in raw.as_chunks::<6>().0.iter().enumerate() {
+                let r = to_u8(u16::from_be_bytes([px[0], px[1]]));
+                let g = to_u8(u16::from_be_bytes([px[2], px[3]]));
+                let b = to_u8(u16::from_be_bytes([px[4], px[5]]));
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok((width, height, rgba))
+}
+
 fn read_netpbm_pixels_into<R: Read>(
     r: &mut R,
     hdr: &NetpbmHeader,

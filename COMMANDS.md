@@ -38,13 +38,27 @@ nullcast ingest <frames_dir|-> [-o <out.bvid|out.gif|-> | --mode ascii-rgb|half|
 ```
 Streams sorted `.pgm` (`P5`) / `.ppm` (`P6`) directories or piped `stdin` (`P5`/`P6` frames or `--raw-gray --width W --height H`) directly into `.bvid`, animated 256-color `.gif`, or live 24-bit terminal playback (`--mode ascii-rgb|half|kitty`). `--filter painterly` blends an O(1)-RAM temporal trail accumulator (`0.35 * curr + 0.65 * prev`) with separable box softening across frames.
 
-### `export` — Built-In Pure-Rust GIF89a, PPM (`P6`) & ANSI (`ascii-rgb`/`bin`)
+### `export` — Built-In Pure-Rust PNG, GIF89a, PPM (`P6`) & ANSI (`ascii-rgb`/`bin`)
 ```bash
-nullcast export <in.bvid|scene.bscene> -o <out.gif|out.ppm|out.ansi|-> [--scale 1|2|3] [--loop] [--threads|-t N]
+nullcast export <in.bvid|scene.bscene> -o <out.png|out.gif|out.ppm|out.ansi|-> [--scale 1|2|3] [--loop] [--frame N | --time T] [--width W --height H] [--threads|-t N] [--asset-dir <dir>]
 ```
+- **`.png`**: Writes a lossless 24-bit RGB PNG still cleanly on CPU (`BTYPE=00` stored DEFLATE stream + Adler-32 + CRC-32) for frame `--frame N` or timestamp `--time T`.
 - **`.gif`**: Streams `1bit` scenes/`.bvid` through a 2-color LZW encoder and `pipeline color` scenes through a 256-color perceptual `6×7×6 + 4 grays` Bayer-dithered GIF89a encoder in O(1) RAM.
 - **`.ppm` or `-` (`stdout`)**: Streams binary Netpbm `P6` (`RGB`, scaled by `--scale 1|2|3`) straight to file or pipe (e.g., `ffmpeg -f image2pipe -vcodec ppm`).
 - **`.ansi`**: Streams DEC 2026 synchronized `--mode ascii-rgb` (`color`) or `--mode bin` (`1bit`) ANSI sequences cleanly without interactive pacing delay.
+
+### `assets` — Global Pixel/Stamp Asset Bank & External Pack Verifier
+```bash
+nullcast assets list [--tag <tag>] [--query <q>] [--asset-dir <dir>]
+nullcast assets verify [<dir>]
+```
+Lists built-in clean-room pixel stamps, curated palettes, and scene templates, and validates local `manifest.json` asset packs (`.png`, `.ppm`, `.pgm`, `.stamp`) against sandbox/traversal and size rules.
+
+### `mcp` — Built-In AI MCP Server (`stdin`/`stdout` JSON-RPC 2.0)
+```bash
+nullcast mcp [--asset-dir <dir>] [--out-dir <dir>]
+```
+Runs a zero-dependency MCP server on `stdin`/`stdout` exposing `search_assets`, `list_palettes`, `get_scene_syntax`, `render_preview` (PNG + ASCII), and sandboxed `export_scene`.
 
 ### `inspect` — Diagnostic 1-Bit `.pbm` Passes
 ```bash
@@ -60,7 +74,7 @@ Decodes and validates headers, `I`/`P_v1`/`P_v2`/`RAW` packets, trailing `BVIX` 
 
 ### `bench` — Performance & Determinism Gate
 ```bash
-nullcast bench <scene.bscene>
+nullcast bench <scene.bscene> [--asset-dir <dir>]
 ```
 Measures live microseconds/frame, `-t 1` and `-t 4` bake timings, `.bvid` compression ratio, and enforces identical SHA-256 hashes between `-t 1` and `-t 4`.
 
@@ -105,27 +119,48 @@ Set `pipeline color` (top-level or inside `render { ... }`) to use the 2D layere
 
 ```text
 pipeline color
-scene_preset lakeside_seasons   # or weather_waterfall | christmas_tree
+scene_preset custom            # omit or use custom for 2D layers & color 3D SDFs
 
 render {
     width 160                   # any even W,H in 16..=2048
     height 90
     fps 30
-    duration 24.0
+    duration 6.0
     loop true
 }
 
-atmosphere {
-    palette auto                # auto | warm_autumn | winter_frost | summer_dusk | moonlit_storm
-    season_cycle true           # true | false
-    seed 2026
-    water_level 0.62            # 0.25..0.85 normalized horizon fraction
-    wind 0.70
-    rain 0.0
-    snow 0.75
-    fireflies 22                # particle count (0..=256)
-    bloom_threshold 0.66
-    bloom_strength 0.90
-    haze_strength 0.22
+stamp mini_lamp {
+    tag firefly
+    map "." transparent
+    map "g" "#fde047"
+    map "m" "#334155"
+    row ".g."
+    row ".m."
+    row "mmm"
 }
+
+layer sky { top "#030816" horizon "#1f456e" stars 0.7 aurora 0.5 moon 0.8 0.2 }
+layer ridge { y 0.58 amp 0.14 color "#0a1428" ridge_color "#456e9c" }
+layer ground { y 0.64 grass 0.0 snow 0.9 }
+layer pattern { kind circuit x 0 y 0 w 1 h 1 scale 6 color_b "#00f5d4" blend add opacity 0.2 }
+layer shape2d { kind glow_disc x 0.5 y 0.45 rx 0.08 ry 0.08 color "#ff8822" blend add }
+layer sprite { asset pine_snow x 0.3 y 0.64 scale 1.3 anchor bottom_center epx true }
+layer water_mirror { y 0.64 tint "#0b2238" glint 0.6 sun_x 0.8 }
+layer particles { kind snow count 100 color "#eef6ff" }
+layer sdf3d { bg_transparent true opacity 1.0 }
 ```
+
+### Color 3D SDF Primitives & Lights (`v0.7.0`)
+Any `sphere`, `box`, `capsule`, `cylinder`, `cone`, or `plane` accepts optional RGB material fields:
+`color "#ff2e6e"`, `emissive 0.2 1.2 1.5`, `roughness 0.2`, `pattern solid|checker|fbm|grid|rings`.
+`light { ... }` accepts `color`, `sky_top`, `sky_horizon`, and `fog_color`.
+
+---
+
+## AI-Assisted Prompting (Gemini & Optional MCP)
+
+Use AI strictly for **prompting `.bscene` text recipes** — all rendering stays 100% deterministic on CPU:
+
+- **Gemini Web / AI Studio (zero API key):** Copy [`prompts/GEMINI_PROMPT.md`](prompts/GEMINI_PROMPT.md) or run `python3 tools/gemini_prompt.py --show-prompt "<your idea>"`, paste Gemini's `.bscene` response into a file, and run `nullcast export scene.bscene -o out.png --width 640 --height 360 --frame 30` (or `--scale 2`).
+- **Gemini REST API (`GEMINI_API_KEY`, stdlib-only Python):** `python3 tools/gemini_prompt.py "<your idea>" -o out.png [--width 640 --height 360] [--scale 1|2|3] [--scene-out scene.bscene]` (pass `-o out.gif` for an animated GIF89a loop).
+- **Optional MCP Server (`nullcast mcp`):** For MCP clients that prefer structured tool discovery (`search_assets`, `list_palettes`, `get_scene_syntax`, `render_preview`, `export_scene`) while still only authoring `.bscene` recipes on top of the CPU engine.

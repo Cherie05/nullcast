@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""
+Gemini Prompt -> `.bscene` -> CPU Render helper for `nullcast` (zero third-party pip deps).
+
+AI is used strictly for prompting/authoring compact `.bscene` text recipes referencing built-in
+and `assets_bank/` pixel stamps; all rendering runs 100% locally on CPU via `nullcast`.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SYSTEM_RULES = """You write ONLY valid `.bscene` text scripts for the `nullcast` v0.8.0 engine.
+Output ONLY the raw `.bscene` script wrapped in one ```bscene ... ``` block (no prose).
+
+Core rules:
+- Always include:
+  pipeline color
+  scene_preset custom
+  render { width 160 height 90 fps 30 duration 6.0 loop true }
+  atmosphere { bloom_threshold 0.60 bloom_strength 0.95 haze_strength 0.14 }
+- Quote all hex colors like `"#0b192c"`. Colors > 1.0 HDR float `r g b` trigger soft bloom.
+- Normalized coordinates `(x, y)` run from `0.0` (left/top) to `1.0` (right/bottom).
+- `stamp <name> { tag <solid|foliage|wood|grass|water|foam|snow|firefly|stone|sky> map "." transparent map "a" "#hex" row "..a.." }`
+- Ordered `layer` blocks:
+  - `layer sky { top "#hex" mid "#hex" horizon "#hex" stars 0.6 aurora 0.4 aurora_color "#hex" sun x y sun_size 0.06 sun_color "#hex" moon x y moon_size 0.045 moon_crescent 0.35 }`
+  - `layer ridge { y 0.58 amp 0.15 freq 2.8 detail 0.35 scroll 0.0 color "#hex" ridge_color "#hex" fog 0.2 seed 505 }`
+  - `layer ground { y 0.64 color "#hex" rim_color "#hex" grass 0.5 grass_color "#hex" wind 0.5 snow 0.0 }`
+  - `layer pattern { kind checker|brick|wood|water|clouds|nebula|circuit|waves|plasma x 0 y 0 w 1 h 1 scale 6 speed 1 color_a "#hex" color_b "#hex" blend normal|add|multiply|screen opacity 0.25 glow 0.3 }`
+  - `layer shape2d { kind disc|rect|ring|glow_disc x 0.5 y 0.5 rx 0.08 ry 0.08 color "#hex" glow 0.6 softness 0.25 thickness 0.18 blend normal|add|screen opacity 1.0 bob_amp 0.0 bob_freq 1.0 }`
+  - `layer sprite { asset <id_or_stamp> x 0.5 y 0.64 scale 1.3 anchor bottom_center|center|top_left flip_x false tint "#ffffff" opacity 1.0 glow 0.3 epx true bob_amp 0.0 bob_freq 1.0 sway_amp 0.0 sway_freq 1.0 }`
+  - `layer water_mirror { y 0.65 tint "#hex" darken 0.72 ripple_amp 0.012 ripple_freq 26.0 speed 2.0 glint 0.7 sun_x 0.8 }`
+  - `layer particles { kind snow|rain|fireflies|leaves|sparks count 80 size 1.0 speed 1.0 wind 0.3 color "#hex" glow 0.7 y_min 0.0 y_max 0.95 }`
+  - `layer sdf3d { bg_transparent true opacity 1.0 }`
+- Optional 3D SDF shapes (`sphere`, `box`, `capsule`, `cylinder`, `cone`, `plane`, `camera`, `light`):
+  - `camera { path static|walk|orbit|tunnel pos x y z target x y z fov 54 radius 4.8 bob 0.08 }`
+  - `light { dir x y z color r g b fog_density 0.025 ambient 0.22 sky_top "#hex" sky_horizon "#hex" fog_color "#hex" }`
+  - Primitive attrs: `pos x y z`, `rot x y z`, `size w h d` (box), `radius r`, `height h`, `round r`, `y y0` (plane), `op union|smooth_union k|subtract`, `color "#hex"`, `emissive r g b`, `roughness 0.05..1.0`, `pattern solid|checker|fbm|grid|rings`.
+"""
+
+
+def find_nullcast_bin(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    for cand in ("./target/release/nullcast", "./target/debug/nullcast", "nullcast"):
+        if cand == "nullcast" or Path(cand).is_file():
+            return cand
+    return "./target/release/nullcast"
+
+
+def query_asset_catalog(bin_path: str, asset_dir: str | None) -> str:
+    cmd = [bin_path, "assets", "list"]
+    if asset_dir:
+        cmd.extend(["--asset-dir", asset_dir])
+    try:
+        res = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=10)
+        return res.stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return f"(Could not query `{bin_path} assets list`: {exc})"
+
+
+def build_full_prompt(user_prompt: str, catalog: str) -> str:
+    return (
+        f"{SYSTEM_RULES}\n"
+        f"Available Global AssetBank Sprites:\n{catalog}\n\n"
+        f"Create a clean, visually vivid, seamlessly looping `.bscene` for:\n{user_prompt.strip()}\n"
+    )
+
+
+def call_gemini(api_key: str, model: str, prompt_text: str) -> str:
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent?key={api_key}"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt_text}]}],
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 2048},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Gemini HTTP {exc.code}: {err_body}") from exc
+
+    try:
+        parts = body["candidates"][0]["content"]["parts"]
+        return "\n".join(p.get("text", "") for p in parts).strip()
+    except (KeyError, IndexError) as exc:
+        raise RuntimeError(f"Unexpected Gemini response: {json.dumps(body)[:400]}") from exc
+
+
+def extract_bscene(raw: str) -> str:
+    m = re.search(r"```(?:bscene|text)?\s*\n(.*?)```", raw, flags=re.DOTALL | re.IGNORECASE)
+    return (m.group(1) if m else raw).strip() + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Prompt Gemini to generate a .bscene recipe and render it locally on CPU via nullcast."
+    )
+    ap.add_argument("prompt", help="Scene idea, e.g. 'autumn mountain shrine at dusk'")
+    ap.add_argument("-o", "--out", default="gemini_render.png", help="Output .png or .gif path")
+    ap.add_argument("--scene-out", default="", help="Optional path to save the generated .bscene")
+    ap.add_argument("--model", default="gemini-2.5-flash", help="Gemini model id")
+    ap.add_argument("--width", type=int, default=640, help="Output render width")
+    ap.add_argument("--height", type=int, default=360, help="Output render height")
+    ap.add_argument("--time", type=float, default=1.0, help="Still PNG render time in seconds")
+    ap.add_argument("--scale", type=int, default=1, help="Export integer scale 1|2|3")
+    ap.add_argument("--asset-dir", default="assets_bank", help="Asset directory for nullcast")
+    ap.add_argument("--bin", default=None, help="Path to nullcast binary")
+    ap.add_argument(
+        "--show-prompt",
+        action="store_true",
+        help="Print the complete one-shot prompt (for pasting into Gemini Web) and exit",
+    )
+    args = ap.parse_args()
+
+    bin_path = find_nullcast_bin(args.bin)
+    asset_dir = args.asset_dir if Path(args.asset_dir).is_dir() else None
+    catalog = query_asset_catalog(bin_path, asset_dir)
+    full_prompt = build_full_prompt(args.prompt, catalog)
+
+    if args.show_prompt:
+        print(full_prompt)
+        return 0
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        print(
+            "GEMINI_API_KEY is not set.\n"
+            "Run with --show-prompt to print the exact prompt for Gemini Web (`gemini.google.com`),\n"
+            "or export GEMINI_API_KEY=... and re-run.",
+            file=sys.stderr,
+        )
+        return 2
+
+    scene_path = Path(args.scene_out) if args.scene_out else Path(args.out).with_suffix(".bscene")
+    raw = call_gemini(api_key, args.model, full_prompt)
+    bscene = extract_bscene(raw)
+    scene_path.write_text(bscene, encoding="utf-8")
+
+    cmd = [
+        bin_path,
+        "export",
+        str(scene_path),
+        "-o",
+        args.out,
+        "--width",
+        str(args.width),
+        "--height",
+        str(args.height),
+        "--scale",
+        str(args.scale),
+    ]
+    if args.out.lower().endswith(".gif"):
+        cmd.append("--loop")
+    else:
+        cmd.extend(["--time", str(args.time)])
+    if asset_dir:
+        cmd.extend(["--asset-dir", asset_dir])
+
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        # One automatic repair pass feeding exact nullcast parser error back to Gemini.
+        repair_prompt = (
+            f"{full_prompt}\n"
+            f"Your previous `.bscene` failed validation with error:\n{res.stderr.strip()}\n\n"
+            f"Previous `.bscene`:\n```bscene\n{bscene}```\n"
+            f"Fix ONLY the invalid field/syntax and output the corrected `.bscene`."
+        )
+        bscene = extract_bscene(call_gemini(api_key, args.model, repair_prompt))
+        scene_path.write_text(bscene, encoding="utf-8")
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print(res.stderr, file=sys.stderr)
+            return res.returncode
+
+    print(f"saved scene -> {scene_path}")
+    print(res.stdout.strip())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

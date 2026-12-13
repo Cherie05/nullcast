@@ -27,7 +27,6 @@ impl Default for PostParams {
 /// Pre-allocated scratch buffers for O(1)-memory separable bloom & haze passes.
 #[derive(Debug, Default)]
 pub struct PostBuffers {
-    bright: Vec<[f32; 3]>,
     tmp: Vec<[f32; 3]>,
     tight: Vec<[f32; 3]>,
     wide: Vec<[f32; 3]>,
@@ -35,8 +34,7 @@ pub struct PostBuffers {
 
 impl PostBuffers {
     pub fn ensure_size(&mut self, pixels: usize) {
-        if self.bright.len() != pixels {
-            self.bright.resize(pixels, [0.0; 3]);
+        if self.tight.len() != pixels {
             self.tmp.resize(pixels, [0.0; 3]);
             self.tight.resize(pixels, [0.0; 3]);
             self.wide.resize(pixels, [0.0; 3]);
@@ -167,7 +165,7 @@ pub fn apply_bloom_and_haze(frame: &mut ColorFrame, scratch: &mut PostBuffers, p
     };
 
     if params.bloom_strength > 1e-5 {
-        for (dst, &src) in scratch.bright.iter_mut().zip(frame.rgb.iter()) {
+        for (dst, &src) in scratch.tight.iter_mut().zip(frame.rgb.iter()) {
             *dst = [
                 (sanitize_nonneg(src[0]) - thresh).max(0.0),
                 (sanitize_nonneg(src[1]) - thresh).max(0.0),
@@ -175,9 +173,9 @@ pub fn apply_bloom_and_haze(frame: &mut ColorFrame, scratch: &mut PostBuffers, p
             ];
         }
 
-        // Two box passes approximate Gaussian falloff smoothly at tight and wide radii.
+        // Two box passes approximate Gaussian falloff smoothly while reusing 3 scratch buffers.
         box_blur_separable(
-            &scratch.bright,
+            &scratch.tight,
             w,
             h,
             params.tight_radius,

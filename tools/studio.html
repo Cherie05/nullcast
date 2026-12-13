@@ -192,6 +192,8 @@
       <option value="lakeside">Preset: v0.5 lakeside_seasons_24s (color)</option>
       <option value="waterfall">Preset: v0.5 weather_waterfall_20s (color)</option>
       <option value="christmas">Preset: v0.5 christmas_tree_12s (color)</option>
+      <option value="neon_3d">Preset: v0.7 neon_3d_crystals (color 3D SDF)</option>
+      <option value="pixel_space">Preset: v0.7 pixel_craft (2D layers + stamp)</option>
       <option value="forest">Preset: v0.1 forest_walk_30s (1bit)</option>
       <option value="rain">Preset: v0.1 loop_rain_4s (1bit)</option>
       <option value="tunnel">Preset: v0.1 loop_tunnel_4s (1bit)</option>
@@ -205,6 +207,7 @@
       <button type="button" id="importBtn">Import .bscene</button>
     </label>
     <button id="copyBtn">Copy .bscene</button>
+    <button id="savePngBtn" title="Save current canvas frame as PNG">Save PNG</button>
     <button class="primary" id="downloadBtn">Export .bscene</button>
   </div>
 </header>
@@ -245,6 +248,7 @@
             <option value="lakeside_seasons">lakeside_seasons</option>
             <option value="weather_waterfall">weather_waterfall</option>
             <option value="christmas_tree">christmas_tree</option>
+            <option value="custom">custom (2D layers / color 3D)</option>
           </select>
         </label>
         <label>Palette
@@ -369,13 +373,13 @@
   <!-- Right Column: Live .bscene Source -->
   <div class="card">
     <div class="section-title">
-      <span>Generated .bscene Source</span>
+      <span>.bscene Source (Editable Live)</span>
       <span class="meta-pill" id="cmdHint">nullcast live scene.bscene</span>
     </div>
-    <textarea id="sourceOut" readonly></textarea>
+    <textarea id="sourceOut"></textarea>
     <div style="font-size:11px;color:var(--muted);">
       Run locally:<br>
-      <code id="cliSample">./target/release/nullcast live scenes/v0.5/lakeside_seasons_24s.bscene --mode ascii-rgb</code>
+      <code id="cliSample">./target/release/nullcast live scenes/v0.7/cozy_village_6s.bscene --mode ascii-rgb</code>
     </div>
   </div>
 </main>
@@ -422,6 +426,57 @@
       scene_preset: "christmas_tree",
       render: { pipeline: "color", width: 160, height: 90, fps: 30, duration: 12.0, loop: true, dither: "blue", hysteresis: 0.05, reproject: true, max_steps: 96 },
       atmosphere: { palette: "winter_frost", season_cycle: false, seed: 2026, water_level: 0.76, wind: 0.55, rain: 0.0, snow: 0.90, fireflies: 48, bloom_threshold: 0.58, bloom_strength: 1.05, haze_strength: 0.14 },
+      camera: { path: "static", pos: [0, 1.5, 4], target: [0, 1.5, 0], speed: 1.0, bob: 0.0, sway: 0.0, fov: 58, radius: 5.0 },
+      light: { dir: [0.32, 0.82, -0.48], fog_density: 0.04, fog_bias: 0.2, ambient: 0.2, contrast: 1.15 },
+      biome: { kind: "none", seed: 2026, density: 0.5, wind: 0.5, cell_size: 4.5, corridor_width: 2.5 },
+      primitives: []
+    },
+    neon_3d: {
+      name: "neon_3d_orbit.bscene",
+      scene_preset: "custom",
+      rawSource: `pipeline color
+scene_preset custom
+render { width 160 height 90 fps 30 duration 6.0 loop true max_steps 80 }
+atmosphere { bloom_threshold 0.65 bloom_strength 0.95 haze_strength 0.12 }
+camera { path orbit pos 0 2.0 5.0 target 0 0.9 0 fov 55 radius 4.4 }
+light { dir 0.45 0.8 -0.35 fog_density 0.025 sky_top "#05091a" sky_horizon "#1d3158" fog_color "#0e1730" }
+plane { y 0 color "#16243a" pattern grid roughness 0.25 }
+sphere { pos -0.95 1.05 0 radius 0.75 color "#ff2e6e" roughness 0.18 }
+box { pos 0.95 1.05 0 size 1.15 1.15 1.15 round 0.12 color "#00e5ff" emissive 0.1 1.1 1.45 }
+`,
+      render: { pipeline: "color", width: 160, height: 90, fps: 30, duration: 6.0, loop: true, dither: "blue", hysteresis: 0.05, reproject: true, max_steps: 80 },
+      atmosphere: { ...DEFAULT_ATMOS },
+      camera: { path: "orbit", pos: [0, 2.0, 5.0], target: [0, 0.9, 0], speed: 1.0, bob: 0.0, sway: 0.0, fov: 55, radius: 4.4 },
+      light: { dir: [0.45, 0.8, -0.35], fog_density: 0.025, fog_bias: 0.2, ambient: 0.2, contrast: 1.15 },
+      biome: { kind: "none", seed: 1337, density: 0.5, wind: 0.5, cell_size: 4.5, corridor_width: 2.5 },
+      primitives: []
+    },
+    pixel_space: {
+      name: "pixel_craft_loop.bscene",
+      scene_preset: "custom",
+      rawSource: `pipeline color
+scene_preset custom
+render { width 160 height 90 fps 30 duration 4.0 loop true }
+atmosphere { bloom_threshold 0.65 bloom_strength 0.85 haze_strength 0.10 }
+stamp craft {
+  tag solid
+  map "." transparent
+  map "w" "#e2e8f0"
+  map "c" "#38bdf8"
+  map "f" "#ff7b00"
+  row "...w..."
+  row "..wcw.."
+  row ".wwcww."
+  row "wwwww.."
+  row ".f...f."
+}
+layer sky { top "#040814" mid "#0f1e3d" horizon "#3a2254" stars 0.75 aurora 0.50 moon 0.80 0.20 }
+layer pattern { kind nebula opacity 0.25 blend add scale 4.5 }
+layer sprite { asset craft x 0.48 y 0.46 scale 2.0 bob_amp 0.04 epx true glow 0.5 }
+layer particles { kind sparks count 28 glow 1.2 color "#ff9e2c" }
+`,
+      render: { pipeline: "color", width: 160, height: 90, fps: 30, duration: 4.0, loop: true, dither: "blue", hysteresis: 0.05, reproject: true, max_steps: 96 },
+      atmosphere: { ...DEFAULT_ATMOS },
       camera: { path: "static", pos: [0, 1.5, 4], target: [0, 1.5, 0], speed: 1.0, bob: 0.0, sway: 0.0, fov: 58, radius: 5.0 },
       light: { dir: [0.32, 0.82, -0.48], fog_density: 0.04, fog_bias: 0.2, ambient: 0.2, contrast: 1.15 },
       biome: { kind: "none", seed: 2026, density: 0.5, wind: 0.5, cell_size: 4.5, corridor_width: 2.5 },
@@ -1061,9 +1116,9 @@
 
   function updateAll() {
     validateState();
-    $("sourceOut").value = buildBsceneText();
+    $("sourceOut").value = state.rawSource || buildBsceneText();
     const isColor = (state.render.pipeline || "1bit") === "color";
-    const dir = isColor ? "scenes/v0.5" : "archive/scenes/v0.1";
+    const dir = isColor ? "scenes/v0.7" : "archive/scenes/v0.1";
     const mode = isColor ? "ascii-rgb" : "bin";
     $("cliSample").textContent = `./target/release/nullcast live ${dir}/${state.name || "scene.bscene"} --mode ${mode}`;
     $("cmdHint").textContent = `nullcast live ... --mode ${mode}`;
@@ -1071,9 +1126,15 @@
     drawPreviews();
   }
 
+  $("sourceOut").addEventListener("input", () => {
+    state.rawSource = $("sourceOut").value;
+    syncWasmScene();
+    drawPreviews();
+  });
+
   document.querySelectorAll("input, select").forEach(el => {
     if (["presetSelect", "importFile", "wasmFile", "timeSlider"].includes(el.id)) return;
-    el.addEventListener("input", () => { readStateFromInputs(); updateAll(); });
+    el.addEventListener("input", () => { state.rawSource = null; readStateFromInputs(); updateAll(); });
   });
 
   $("loadWasmBtn").onclick = () => $("wasmFile").click();
@@ -1128,6 +1189,14 @@
 
   $("copyBtn").onclick = async () => {
     try { await navigator.clipboard.writeText($("sourceOut").value); } catch (_) {}
+  };
+
+  $("savePngBtn").onclick = () => {
+    const vc = $("wasmCanvas");
+    const a = document.createElement("a");
+    a.href = vc.toDataURL("image/png");
+    a.download = (state.name || "nullcast").replace(/\.bscene$/, "") + ".png";
+    a.click();
   };
 
   $("downloadBtn").onclick = () => {

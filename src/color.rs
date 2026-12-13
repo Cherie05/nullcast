@@ -91,6 +91,35 @@ impl Rgb {
             srgb_u8_to_linear(c[2]),
         )
     }
+
+    /// Parse `#RRGGBB` or `RRGGBB` (optionally with 2 alpha hex digits) into linear RGB.
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let h = hex.strip_prefix('#').unwrap_or(hex);
+        if h.len() != 6 && h.len() != 8 {
+            return None;
+        }
+        let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+        Some(Self::from_srgb_u8([r, g, b]))
+    }
+}
+
+/// Parse `#RRGGBB` or `#RRGGBBAA` into an sRGB `[u8; 4]` RGBA pixel.
+pub fn parse_hex_rgba_u8(hex: &str) -> Option<[u8; 4]> {
+    let h = hex.strip_prefix('#').unwrap_or(hex);
+    if h.len() != 6 && h.len() != 8 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    let a = if h.len() == 8 {
+        u8::from_str_radix(&h[6..8], 16).ok()?
+    } else {
+        255
+    };
+    Some([r, g, b, a])
 }
 
 impl std::ops::Add for Rgb {
@@ -499,6 +528,293 @@ impl ColorFrame {
         }
         hasher.finalize_hex()
     }
+
+    /// Composite a `SpriteImage` onto this framebuffer with nearest-neighbor pixel precision.
+    pub fn blit_sprite(&mut self, sprite: &SpriteImage, opts: BlitOpts) {
+        if sprite.width == 0 || sprite.height == 0 || self.w == 0 || self.h == 0 {
+            return;
+        }
+        if opts.opacity <= 0.0 || opts.scale <= 0.0 {
+            return;
+        }
+        let unit_px = if opts.raw_pixels {
+            opts.scale.max(0.25)
+        } else {
+            (opts.scale * ((self.h as f32) / 90.0)).max(0.25)
+        };
+
+        let src_storage: Option<SpriteImage> = if opts.epx {
+            Some(sprite.upscale_epx2())
+        } else {
+            None
+        };
+        let (src, src_scale) = match src_storage.as_ref() {
+            Some(up) => (up, unit_px * 0.5),
+            None => (sprite, unit_px),
+        };
+
+        let dst_w = ((sprite.width as f32) * unit_px).round().max(1.0);
+        let dst_h = ((sprite.height as f32) * unit_px).round().max(1.0);
+        let anchor_x = opts.x * (self.w as f32);
+        let anchor_y = opts.y * (self.h as f32);
+        let (x0_f, y0_f) = match opts.anchor {
+            SpriteAnchor::TopLeft => (anchor_x, anchor_y),
+            SpriteAnchor::Center => (anchor_x - dst_w * 0.5, anchor_y - dst_h * 0.5),
+            SpriteAnchor::BottomCenter => (anchor_x - dst_w * 0.5, anchor_y - dst_h),
+        };
+
+        let x_start = x0_f.floor().max(0.0) as i32;
+        let y_start = y0_f.floor().max(0.0) as i32;
+        let x_end = (x0_f + dst_w).ceil().min(self.w as f32) as i32;
+        let y_end = (y0_f + dst_h).ceil().min(self.h as f32) as i32;
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+
+        let inv_scale = 1.0 / src_scale;
+        let gain = 1.0 + opts.glow.max(0.0);
+        let opacity = opts.opacity.clamp(0.0, 1.0);
+        let fw = self.w as usize;
+
+        for py in y_start..y_end {
+            let sy_f = ((py as f32 + 0.5 - y0_f) * inv_scale).floor();
+            if sy_f < 0.0 || sy_f >= (src.height as f32) {
+                continue;
+            }
+            let sy_raw = sy_f as u32;
+            let sy = if opts.flip_y {
+                src.height - 1 - sy_raw
+            } else {
+                sy_raw
+            };
+            let row_off = (py as usize) * fw;
+            let src_row_off = (sy as usize) * (src.width as usize);
+
+            for px in x_start..x_end {
+                let sx_f = ((px as f32 + 0.5 - x0_f) * inv_scale).floor();
+                if sx_f < 0.0 || sx_f >= (src.width as f32) {
+                    continue;
+                }
+                let sx_raw = sx_f as u32;
+                let sx = if opts.flip_x {
+                    src.width - 1 - sx_raw
+                } else {
+                    sx_raw
+                };
+                let p = (src_row_off + (sx as usize)) * 4;
+                let alpha = ((src.rgba[p + 3] as f32) * (1.0 / 255.0)) * opacity;
+                if alpha <= 0.002 {
+                    continue;
+                }
+                let sample = Rgb::from_srgb_u8([src.rgba[p], src.rgba[p + 1], src.rgba[p + 2]])
+                    * opts.tint;
+                let lit = sample.scale(gain);
+                let idx = row_off + (px as usize);
+                let dst = Rgb::from_arr(self.rgb[idx]);
+                let out = match opts.blend {
+                    BlendMode::Normal => dst.lerp(lit, alpha),
+                    BlendMode::Add => dst + lit.scale(alpha),
+                    BlendMode::Multiply => dst.lerp(dst * lit, alpha),
+                    BlendMode::Screen => {
+                        let s = Rgb::new(
+                            1.0 - (1.0 - dst.r.clamp(0.0, 1.0)) * (1.0 - lit.r.clamp(0.0, 1.0)),
+                            1.0 - (1.0 - dst.g.clamp(0.0, 1.0)) * (1.0 - lit.g.clamp(0.0, 1.0)),
+                            1.0 - (1.0 - dst.b.clamp(0.0, 1.0)) * (1.0 - lit.b.clamp(0.0, 1.0)),
+                        );
+                        dst.lerp(s, alpha)
+                    }
+                };
+                self.rgb[idx] = out.to_arr();
+                if alpha >= 0.45 && matches!(opts.blend, BlendMode::Normal) {
+                    self.tags[idx] = opts.tag_override.unwrap_or(src.default_tag) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Blending mode for 2D sprite & layer compositing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Add,
+    Multiply,
+    Screen,
+}
+
+/// Positioning anchor for normalized `(x, y)` sprite placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpriteAnchor {
+    #[default]
+    Center,
+    BottomCenter,
+    TopLeft,
+}
+
+/// Parameters controlling how a `SpriteImage` is composited onto a `ColorFrame`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlitOpts {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub raw_pixels: bool,
+    pub anchor: SpriteAnchor,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub tint: Rgb,
+    pub opacity: f32,
+    pub blend: BlendMode,
+    pub glow: f32,
+    pub epx: bool,
+    pub tag_override: Option<MaterialTag>,
+}
+
+impl Default for BlitOpts {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            scale: 1.0,
+            raw_pixels: false,
+            anchor: SpriteAnchor::Center,
+            flip_x: false,
+            flip_y: false,
+            tint: Rgb::WHITE,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            glow: 0.0,
+            epx: false,
+            tag_override: None,
+        }
+    }
+}
+
+/// Compact RGBA sprite / pixel-art stamp stored in canonical sRGB `[u8; 4]` order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpriteImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub default_tag: MaterialTag,
+}
+
+impl SpriteImage {
+    pub fn from_rgba(
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        default_tag: MaterialTag,
+    ) -> Option<Self> {
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            rgba,
+            default_tag,
+        })
+    }
+
+    /// Build a crisp pixel sprite from ASCII art rows and a `(char, [r,g,b,a])` key palette.
+    pub fn from_char_grid(
+        rows: &[&str],
+        palette: &[(char, [u8; 4])],
+        default_tag: MaterialTag,
+    ) -> Self {
+        let height = rows.len() as u32;
+        let width = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0) as u32;
+        if width == 0 || height == 0 {
+            return Self {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+                default_tag,
+            };
+        }
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        for (y, row) in rows.iter().enumerate() {
+            for (x, ch) in row.chars().enumerate() {
+                if let Some(&(_, col)) = palette.iter().find(|&&(k, _)| k == ch) {
+                    let off = (y * (width as usize) + x) * 4;
+                    rgba[off..off + 4].copy_from_slice(&col);
+                }
+            }
+        }
+        Self {
+            width,
+            height,
+            rgba,
+            default_tag,
+        }
+    }
+
+    /// Clean-room 2x EPX / Scale2x edge-smoothing pixel-art upscaler.
+    pub fn upscale_epx2(&self) -> Self {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return self.clone();
+        }
+        let ow = w * 2;
+        let oh = h * 2;
+        let mut out = vec![0u8; ow * oh * 4];
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * w + x) * 4;
+            [
+                self.rgba[off],
+                self.rgba[off + 1],
+                self.rgba[off + 2],
+                self.rgba[off + 3],
+            ]
+        };
+
+        for y in 0..h {
+            let ym = y.saturating_sub(1);
+            let yp = (y + 1).min(h - 1);
+            for x in 0..w {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(w - 1);
+                let p = px_at(x, y);
+                let a = px_at(x, ym);
+                let b = px_at(xp, y);
+                let c = px_at(xm, y);
+                let d = px_at(x, yp);
+
+                let (mut e0, mut e1, mut e2, mut e3) = (p, p, p, p);
+                if c == a && c != d && a != b {
+                    e0 = a;
+                }
+                if a == b && a != c && b != d {
+                    e1 = b;
+                }
+                if d == c && d != b && c != a {
+                    e2 = c;
+                }
+                if b == d && b != a && d != c {
+                    e3 = d;
+                }
+
+                let dst0 = ((y * 2) * ow + x * 2) * 4;
+                let dst1 = dst0 + 4;
+                let dst2 = ((y * 2 + 1) * ow + x * 2) * 4;
+                let dst3 = dst2 + 4;
+                out[dst0..dst0 + 4].copy_from_slice(&e0);
+                out[dst1..dst1 + 4].copy_from_slice(&e1);
+                out[dst2..dst2 + 4].copy_from_slice(&e2);
+                out[dst3..dst3 + 4].copy_from_slice(&e3);
+            }
+        }
+
+        Self {
+            width: ow as u32,
+            height: oh as u32,
+            rgba: out,
+            default_tag: self.default_tag,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -541,5 +857,39 @@ mod tests {
                 assert!((0.0..=1.0).contains(&a));
             }
         }
+    }
+
+    #[test]
+    fn sprite_char_grid_epx2_and_blitting_work() {
+        let sprite = SpriteImage::from_char_grid(
+            &[".#..", "###.", ".#..", "...."],
+            &[('#', [255, 128, 32, 255])],
+            MaterialTag::Firefly,
+        );
+        assert_eq!((sprite.width, sprite.height), (4, 4));
+        let up = sprite.upscale_epx2();
+        assert_eq!((up.width, up.height), (8, 8));
+
+        let mut frame = ColorFrame::new(32, 18);
+        frame.clear(Rgb::BLACK, MaterialTag::Sky);
+        frame.blit_sprite(
+            &sprite,
+            BlitOpts {
+                x: 0.5,
+                y: 0.5,
+                scale: 1.0,
+                raw_pixels: true,
+                blend: BlendMode::Add,
+                glow: 0.5,
+                ..BlitOpts::default()
+            },
+        );
+        let center = frame.get_rgb(15, 8);
+        assert!(center.r > 0.8 && center.b < 0.1);
+        // Additive blend does not overwrite background Sky tag directly
+        assert_eq!(frame.get_tag(15, 8), MaterialTag::Sky);
+
+        // Transparent corner stays pure black
+        assert_eq!(frame.get_rgb(0, 0), Rgb::BLACK);
     }
 }

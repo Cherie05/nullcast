@@ -1,7 +1,7 @@
 # Engine v0.5.0 — Winter Night Aurora, Glowing Christmas Tree & Frozen Reflection (12s seamless loop)
 # Best live preview:
-#   nullcast live scenes/v0.5/christmas_tree_12s.bscene --mode ascii-rgb
-#   nullcast live scenes/v0.5/christmas_tree_12s.bscene --mode half
+#   nullcast live archive/scenes/v0.5/christmas_tree_12s.bscene --mode ascii-rgb
+#   nullcast live archive/scenes/v0.5/christmas_tree_12s.bscene --mode half
 
 pipeline color
 scene_preset christmas_tree

@@ -4,13 +4,17 @@ use std::fmt;
 use std::io;
 
 pub mod accel;
+pub mod assets;
 pub mod codec;
 pub mod color;
 pub mod dsl;
 pub mod gif;
 pub mod ingest;
+pub mod json;
 pub mod layers;
 pub mod math;
+pub mod mcp;
+pub mod png;
 pub mod post;
 pub mod present;
 pub mod quantize;

@@ -2,7 +2,21 @@
 
 All notable changes to **`nullcast`** are documented in this file.
 
-## [0.6.0] — Unreleased (`main`)
+## [0.8.0] — Global Asset Bank, Color 3D SDF, Lossless PNG & Gemini/MCP Prompting (`2026-12-13`)
+
+### Added
+- **Lossless Zero-Crate PNG Codec (`src/png.rs`):** Streaming `BTYPE=00` uncompressed-DEFLATE PNG writer (`~64 KB` staging memory even at `1280×720`) plus full RFC 1951 DEFLATE Inflate decoder (`PNG` types 0/2/3/4/6) and `nullcast export -o out.png [--frame N | --time T] [--width W --height H]`.
+- **Composable 2D Scene Language & Pixel Stamps (`src/dsl.rs`, `src/color.rs`, `src/layers.rs`):** Added quoted strings & `"#rrggbb"` hex colors to `.bscene`, `stamp <name>` pixel-art grids, `ColorFrame::blit_sprite` with 2x EPX/Scale2x upscaling, and arbitrary back-to-front `layer sky|ridge|ground|pattern|shape2d|sprite|water_mirror|particles|sdf3d` composition.
+- **Full-Color 3D SDF Pipeline (`src/sdf.rs`, `src/accel.rs`, `src/render.rs`, `wasm/`):** Added 24-bit RGB `color`, HDR `emissive`, `roughness` Blinn-Phong specular, and `pattern solid|checker|fbm|grid|rings` to all 3D primitives and procedural biomes, plus live `.bscene` text editing & PNG saving in `tools/studio.html`.
+- **Global Asset Bank & Shared RFC 8259 JSON Codec (`src/json.rs`, `src/assets.rs`, `assets_bank/`):** Added 16 clean-room built-in pixel stamps, 6 palettes, 3 templates, verified `assets_bank/manifest.json` loading (`.png`, `.ppm`, `.pgm`, `.stamp` with sandbox traversal checks), `--asset-dir`, and `nullcast assets list|verify`.
+- **AI-Assisted Prompting Only (`prompts/GEMINI_PROMPT.md`, `tools/gemini_prompt.py`, `src/mcp.rs`):** Added a zero-dependency stdlib Python helper and one-shot Gemini prompt guide for generating `.bscene` text recipes via Gemini Web or `GEMINI_API_KEY`, alongside an optional zero-dependency JSON-RPC 2.0 `stdio` MCP server (`nullcast mcp`) exposing `search_assets`, `list_palettes`, `get_scene_syntax`, `render_preview`, and sandboxed `export_scene` while CPU Rust renders all pixels locally.
+- **Canonical Scenes & Showcase Assets:** Added `scenes/v0.7/cyberpunk_alley_4s.bscene`, `scenes/v0.7/cozy_village_6s.bscene`, `scenes/v0.7/neon_3d_orbit_6s.bscene`, and rendered showcases under `assets/v0.8/`.
+- **Reduced 720p Bloom Peak RSS (`src/post.rs`):** Reused a 3-buffer blur layout (down from 4), cutting `1280×720` PNG export RSS to ~`48 MB` while keeping bloom output bit-identical.
+
+### Changed
+- Moved `v0.5.0` (`assets/v0.5/`) and `v0.6.0` (`assets/christmas/`, `scenes/v0.5/`) showcase assets and scenes into `archive/` alongside `v0.1.0`, `v0.2.0`, and `v0.4.0`.
+
+## [0.6.0] — Unified `nullcast` Release & Holiday Showcase
 
 ### Changed
 - Unified repository, Cargo crates (`nullcast`, `nullcast-wasm`), CLI binary, installer scripts, GitHub Actions release artifacts, WASM C ABI (`nc_*`), and browser studio (`tools/studio.html`) under the **`nullcast`** name *(formerly prototyped as `bitframe` in `v0.1`–`v0.5`)*.

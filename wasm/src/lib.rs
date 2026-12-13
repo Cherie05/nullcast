@@ -3,9 +3,10 @@
 use std::sync::Mutex;
 
 use nullcast::accel::SceneAccel;
+use nullcast::assets::AssetBank;
 use nullcast::color::Rgb;
 use nullcast::dsl::{parse_scene, PipelineKind, SceneSpec};
-use nullcast::layers::{render_color_frame, ColorRenderScratch};
+use nullcast::layers::{render_color_frame_with, ColorRenderScratch};
 use nullcast::render::{render_temporal_frame, TemporalState, TILE_W};
 
 const MAX_WASM_SCENE_BYTES: usize = 256 * 1024;
@@ -18,12 +19,24 @@ struct LoadedScene {
     last_frame: Option<u32>,
 }
 
-#[derive(Default)]
 struct WasmEngine {
     input_buf: Vec<u8>,
     scene: Option<LoadedScene>,
+    assets: AssetBank,
     rgba_buf: Vec<u8>,
     error_buf: Vec<u8>,
+}
+
+impl Default for WasmEngine {
+    fn default() -> Self {
+        Self {
+            input_buf: Vec::new(),
+            scene: None,
+            assets: AssetBank::builtin(),
+            rgba_buf: Vec::new(),
+            error_buf: Vec::new(),
+        }
+    }
 }
 
 static ENGINE: Mutex<Option<WasmEngine>> = Mutex::new(None);
@@ -101,6 +114,7 @@ pub extern "C" fn nc_parse_scene(len: u32) -> i32 {
 }
 
 fn render_loaded_rgba(eng: &mut WasmEngine, frame: u32) -> i32 {
+    let assets = &eng.assets;
     let Some(loaded) = eng.scene.as_mut() else {
         set_error(eng, "no scene loaded");
         return 0;
@@ -116,7 +130,7 @@ fn render_loaded_rgba(eng: &mut WasmEngine, frame: u32) -> i32 {
         let scratch = loaded
             .color_scratch
             .get_or_insert_with(|| ColorRenderScratch::new(w as u32, h as u32));
-        render_color_frame(&loaded.spec, idx, 1, scratch);
+        render_color_frame_with(&loaded.spec, idx, 1, scratch, &|id| assets.get_sprite(id));
         for (px_dst, &lin) in eng
             .rgba_buf
             .as_chunks_mut::<4>()
@@ -329,5 +343,28 @@ atmosphere {{ seed 2026 wind 0.6 }}
                 assert!(has_color, "expected non-monochrome truecolor RGBA for {preset}");
             });
         }
+
+        // Verify custom composable 2D layers + color 3D SDF pipeline in WASM.
+        let custom_src = r##"
+            pipeline color
+            render { width 96 height 54 fps 30 duration 2 loop true }
+            camera { path static pos 0 1.4 4 target 0 0.8 0 fov 55 }
+            layer sky { top "#040814" horizon "#1e3a6e" stars 0.6 }
+            layer sdf3d { bg_transparent true opacity 1.0 }
+            sphere { pos 0 0.9 0 radius 0.7 color "#ff3366" emissive 0.4 0.1 0.2 }
+        "##;
+        assert_eq!(load_test_scene(custom_src), 1);
+        assert_eq!(nc_pipeline_kind(), 1);
+        assert_eq!(nc_render_rgba_frame(4), 1);
+        assert_eq!(nc_get_frame_len(), 96 * 54 * 4);
+        with_engine(|eng| {
+            let has_vivid = eng
+                .rgba_buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 180 && px[2] > 60);
+            assert!(has_vivid, "expected color 3D SDF sphere rendered into WASM RGBA");
+        });
     }
 }

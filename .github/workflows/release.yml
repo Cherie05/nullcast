@@ -65,7 +65,9 @@ jobs:
           mkdir -p "$STAGE" dist
           cp "target/${{ matrix.target }}/release/nullcast${{ matrix.ext }}" "$STAGE/"
           cp README.md LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md "$STAGE/"
-          cp -r scenes "$STAGE/scenes"
+          cp -r scenes assets_bank prompts "$STAGE/"
+          mkdir -p "$STAGE/tools"
+          cp tools/gemini_prompt.py tools/studio.html "$STAGE/tools/"
           if [[ "${{ matrix.archive }}" == "tar.gz" ]]; then
             tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
           else

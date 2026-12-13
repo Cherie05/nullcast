@@ -1,11 +1,18 @@
 use std::f32::consts::{PI, TAU};
 
+use crate::accel::SceneAccel;
 use crate::color::{
-    fbm_2d, sample_ramp, season_weights, ColorFrame, ColorStop, MaterialTag, Rgb,
+    fbm_2d, sample_ramp, season_weights, BlendMode, BlitOpts, ColorFrame, ColorStop, MaterialTag,
+    Rgb, SpriteImage,
 };
-use crate::dsl::{AtmospherePalette, ColorPreset, SceneSpec};
+use crate::dsl::{
+    AtmospherePalette, BiomeKind, ColorPreset, GroundLayer, LayerParticleKind, LayerSpec,
+    ParticlesLayer, PatternKind, PatternLayer, RidgeLayer, SceneSpec, Shape2dKind, Shape2dLayer,
+    SkyLayer,
+};
 use crate::math::{hash2i, hash_to_signed_f32, hash_to_unit_f32, loop_phase, smoothstep};
 use crate::post::{apply_bloom_and_haze, PostBuffers, PostParams};
+use crate::render::render_color_sdf_into;
 
 /// Reusable scratch buffers for zero-allocation color frame rendering.
 #[derive(Debug, Default)]
@@ -194,7 +201,7 @@ fn draw_bezier_stroke(
 /// Planar mirror + sinusoidal ripple pass executed in parallel over lower water rows,
 /// borrowing finished upper rows immutably so zero locks or extra buffers are required.
 #[allow(clippy::too_many_arguments)]
-fn parallel_water_reflection(
+fn parallel_water_reflection_ex(
     frame: &mut ColorFrame,
     water_y: usize,
     threads: usize,
@@ -203,6 +210,10 @@ fn parallel_water_reflection(
     sun_col: Rgb,
     water_tint: Rgb,
     spec_strength: f32,
+    darken: f32,
+    ripple_scale: f32,
+    ripple_freq: f32,
+    speed_cycles: f32,
 ) {
     let w = frame.w as usize;
     let h = frame.h as usize;
@@ -216,19 +227,22 @@ fn parallel_water_reflection(
     let water_rows = h - water_y;
     let workers = threads.clamp(1, water_rows.max(1));
     let chunk_rows = water_rows.div_ceil(workers);
-    let wave_phase = TAU * 4.0 * phase;
+    let cyc = speed_cycles.round().max(1.0);
+    let wave_phase = TAU * 2.0 * cyc * phase;
 
     let process_strip = |y_rel_start: usize, strip_rgb: &mut [[f32; 3]], strip_tags: &mut [u8]| {
         let rows = strip_rgb.len() / w;
         for lr in 0..rows {
             let y_rel = y_rel_start + lr;
             let depth = ((y_rel as f32) + 0.5) / (water_rows as f32);
-            let src_yf = (water_y as f32 - 1.0) - (y_rel as f32) * (water_y as f32 / water_rows as f32) * 0.92;
+            let src_yf = (water_y as f32 - 1.0)
+                - (y_rel as f32) * (water_y as f32 / water_rows as f32) * 0.92;
             let sy = (src_yf.round() as isize).clamp(0, (water_y as isize) - 1) as usize;
 
-            let ripple_freq = 22.0 + depth * 18.0;
+            let freq = ripple_freq + depth * 18.0;
             let disp_px = (1.6 + depth * 3.8)
-                * ((depth * ripple_freq - wave_phase).sin()
+                * ripple_scale
+                * ((depth * freq - wave_phase).sin()
                     + 0.45 * (depth * 41.0 + wave_phase * 2.0).cos());
             let row_tint_k = 0.26 + depth * 0.34;
             let row_off = lr * w;
@@ -236,29 +250,28 @@ fn parallel_water_reflection(
 
             for x in 0..w {
                 let nx = (x as f32 + 0.5) / (w as f32);
-                let shimmer = ((nx * 45.0 - wave_phase).sin() * 0.5 + 0.5) * 0.6;
-                let sx = ((x as f32 + disp_px + shimmer).round() as isize).clamp(0, (w as isize) - 1) as usize;
-                let refl = Rgb::from_arr(upper_rgb[src_row_off + sx]).scale(0.72);
+                let shimmer = ((nx * 45.0 - wave_phase).sin() * 0.5 + 0.5) * 0.6 * ripple_scale;
+                let sx = ((x as f32 + disp_px + shimmer).round() as isize)
+                    .clamp(0, (w as isize) - 1) as usize;
+                let refl = Rgb::from_arr(upper_rgb[src_row_off + sx]).scale(darken);
                 let mut col = refl.lerp(water_tint, row_tint_k);
                 let mut tag = MaterialTag::Water;
 
-                // Bright shimmering specular column under sun / waterfall axis
                 let dx_sun = (nx - sun_nx).abs();
-                let glint_band = (0.015 + depth * 0.085).max(0.01);
+                let glint_band = (0.014 + depth * 0.075).max(0.01);
                 if dx_sun < glint_band {
                     let center_falloff = 1.0 - smoothstep(0.0, glint_band, dx_sun);
-                    let ripple_gate = ((depth * 56.0 - wave_phase * 2.0).sin() * 0.5 + 0.5)
+                    let ripple_gate = ((depth * 110.0 - wave_phase * 2.0).sin() * 0.5 + 0.5)
                         * ((nx * 90.0 + depth * 18.0 + wave_phase).cos() * 0.5 + 0.5);
                     let glint = center_falloff * ripple_gate * spec_strength;
-                    if glint > 0.12 {
-                        col = col + sun_col.scale(glint);
-                        if glint > 0.45 {
+                    if glint > 0.22 {
+                        col = col + sun_col.scale(glint * 0.82);
+                        if glint > 0.50 {
                             tag = MaterialTag::Foam;
                         }
                     }
                 }
 
-                // Bright thin horizontal shoreline shimmer line cleanly separating bank & lake
                 if y_rel == 0 {
                     let rim = 0.30 + 0.25 * (nx * 40.0 + wave_phase).sin().abs();
                     col = col.lerp(Rgb::new(0.82, 0.90, 0.96), rim);
@@ -267,7 +280,6 @@ fn parallel_water_reflection(
                     col = col.lerp(Rgb::new(0.65, 0.78, 0.88), 0.32);
                 }
 
-                // Keep upper sky tag hint subtle; preserve water identity
                 let _ = upper_tags[src_row_off + sx];
                 strip_rgb[row_off + x] = col.to_arr();
                 strip_tags[row_off + x] = tag as u8;
@@ -291,6 +303,33 @@ fn parallel_water_reflection(
             scope.spawn(move || process_strip(y_rel_start, rgb_chunk, tag_chunk));
         }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_water_reflection(
+    frame: &mut ColorFrame,
+    water_y: usize,
+    threads: usize,
+    phase: f32,
+    sun_nx: f32,
+    sun_col: Rgb,
+    water_tint: Rgb,
+    spec_strength: f32,
+) {
+    parallel_water_reflection_ex(
+        frame,
+        water_y,
+        threads,
+        phase,
+        sun_nx,
+        sun_col,
+        water_tint,
+        spec_strength,
+        0.72,
+        1.0,
+        22.0,
+        2.0,
+    );
 }
 
 fn tree_sway_cx(ny: f32, phase: f32, wind: f32) -> f32 {
@@ -1602,13 +1641,610 @@ fn render_weather_waterfall(
     apply_bloom_and_haze(&mut scratch.frame, &mut scratch.post, &post);
 }
 
-/// Deterministically render frame `frame_idx` of a `pipeline color` `.bscene` into `scratch.frame`.
-pub fn render_color_frame(
+#[inline]
+fn blend_rgb(dst: Rgb, src: Rgb, alpha: f32, blend: BlendMode) -> Rgb {
+    let a = alpha.clamp(0.0, 1.0);
+    match blend {
+        BlendMode::Normal => dst.lerp(src, a),
+        BlendMode::Add => dst + src.scale(a),
+        BlendMode::Multiply => dst.lerp(dst * src, a),
+        BlendMode::Screen => {
+            let s = Rgb::new(
+                1.0 - (1.0 - dst.r.clamp(0.0, 1.0)) * (1.0 - src.r.clamp(0.0, 1.0)),
+                1.0 - (1.0 - dst.g.clamp(0.0, 1.0)) * (1.0 - src.g.clamp(0.0, 1.0)),
+                1.0 - (1.0 - dst.b.clamp(0.0, 1.0)) * (1.0 - src.b.clamp(0.0, 1.0)),
+            );
+            dst.lerp(s, a)
+        }
+    }
+}
+
+/// Partition rows `[y_start..y_end)` across worker threads deterministically using disjoint slices.
+pub(crate) fn for_each_frame_row_strip<F>(
+    frame: &mut ColorFrame,
+    y_start: usize,
+    y_end: usize,
+    threads: usize,
+    f: F,
+) where
+    F: Fn(usize, &mut [[f32; 3]], &mut [u8]) + Sync,
+{
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let ys = y_start.min(h);
+    let ye = y_end.min(h);
+    if w == 0 || ys >= ye {
+        return;
+    }
+    let rows = ye - ys;
+    let start_elem = ys * w;
+    let end_elem = ye * w;
+    let rgb_slice = &mut frame.rgb[start_elem..end_elem];
+    let tag_slice = &mut frame.tags[start_elem..end_elem];
+
+    let workers = threads.clamp(1, rows.max(1));
+    if workers <= 1 {
+        f(ys, rgb_slice, tag_slice);
+        return;
+    }
+
+    let chunk_rows = rows.div_ceil(workers);
+    let chunk_elems = chunk_rows * w;
+    std::thread::scope(|scope| {
+        for (idx, (rc, tc)) in rgb_slice
+            .chunks_mut(chunk_elems)
+            .zip(tag_slice.chunks_mut(chunk_elems))
+            .enumerate()
+        {
+            let row_base = ys + idx * chunk_rows;
+            let f_ref = &f;
+            scope.spawn(move || f_ref(row_base, rc, tc));
+        }
+    });
+}
+
+fn render_layer_sky(frame: &mut ColorFrame, l: &SkyLayer, phase: f32, threads: usize) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let aspect = (w as f32) / (h as f32).max(1.0) * 0.52;
+    let op = l.opacity.clamp(0.0, 1.0);
+    if op <= 0.0 {
+        return;
+    }
+
+    for_each_frame_row_strip(frame, 0, h, threads, |y0, strip_rgb, strip_tags| {
+        let rows = strip_rgb.len() / w;
+        for ly in 0..rows {
+            let y = y0 + ly;
+            let ny = (y as f32 + 0.5) / (h as f32);
+            let grad = if ny < 0.5 {
+                l.top.lerp(l.mid, ny * 2.0)
+            } else {
+                l.mid.lerp(l.horizon, (ny - 0.5) * 2.0)
+            };
+            let row_off = ly * w;
+
+            for x in 0..w {
+                let nx = (x as f32 + 0.5) / (w as f32);
+                let mut col = grad;
+
+                if l.stars > 0.0 && ny < 0.78 {
+                    let sx_i = (nx * 160.0).floor() as i32;
+                    let sy_i = (ny * 90.0).floor() as i32;
+                    let cx_cell = (nx * 160.0).fract() - 0.5;
+                    let cy_cell = (ny * 90.0).fract() - 0.5;
+                    if cx_cell.abs() < 0.36 && cy_cell.abs() < 0.36 {
+                        let sh = hash_to_unit_f32(hash2i(sx_i, sy_i, l.seed));
+                        let thresh = 1.0 - (0.045 * l.stars.clamp(0.0, 1.5));
+                        if sh > thresh {
+                            let tw_p = hash_to_unit_f32(hash2i(sx_i, sy_i, l.seed ^ 0x5A)) * TAU;
+                            let twinkle = 0.55 + 0.45 * (phase * TAU * 3.0 + tw_p).sin();
+                            let fade = (1.0 - ny / 0.78).max(0.0);
+                            col = col + Rgb::new(0.88, 0.94, 1.08).scale(twinkle * fade);
+                        }
+                    }
+                }
+
+                if l.aurora > 0.0 && ny < 0.56 {
+                    let wave = (nx * 5.0 + phase * TAU).sin() * 0.06
+                        + (fbm_2d(nx * 4.0, (phase * 2.0).sin() * 0.5 + 1.2, 2, l.seed ^ 0xA1)
+                            - 0.5)
+                            * 0.10;
+                    let dy_a = (ny - (0.20 + wave)).abs();
+                    let band = (1.0 - smoothstep(0.0, 0.16, dy_a))
+                        * (0.45 + 0.55 * (nx * 14.0 - phase * TAU * 2.0).sin().abs());
+                    col = col + l.aurora_color.scale(band * l.aurora);
+                }
+
+                if let Some([sx, sy]) = l.sun {
+                    let dx = (nx - sx) * aspect;
+                    let dy = ny - sy;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    col = col + l.sun_color.scale((-d * (4.0 / l.sun_size.max(0.02))).exp() * 0.48);
+                    if d < l.sun_size {
+                        let disc = 1.0 - smoothstep(l.sun_size * 0.55, l.sun_size, d);
+                        col = col.lerp(l.sun_color, disc);
+                    }
+                }
+
+                if let Some([mx, my]) = l.moon {
+                    let dx = (nx - mx) * aspect;
+                    let dy = ny - my;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    col = col + l.moon_color.scale((-d * 7.0).exp() * 0.35);
+                    if d < l.moon_size {
+                        let outer = 1.0 - smoothstep(l.moon_size * 0.72, l.moon_size, d);
+                        let shadow = if l.moon_crescent > 0.0 {
+                            let cdx = dx - l.moon_size * 0.34;
+                            let cdy = dy + l.moon_size * 0.14;
+                            let cd = (cdx * cdx + cdy * cdy).sqrt();
+                            smoothstep(l.moon_size * 0.58, l.moon_size * 0.85, cd)
+                                .max(1.0 - l.moon_crescent)
+                        } else {
+                            1.0
+                        };
+                        col = col.lerp(l.moon_color, outer * shadow);
+                    }
+                }
+
+                let dst = Rgb::from_arr(strip_rgb[row_off + x]);
+                strip_rgb[row_off + x] = dst.lerp(col, op).to_arr();
+                strip_tags[row_off + x] = MaterialTag::Sky as u8;
+            }
+        }
+    });
+}
+
+fn render_layer_ridge(frame: &mut ColorFrame, l: &RidgeLayer, phase: f32, threads: usize) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let op = l.opacity.clamp(0.0, 1.0);
+    if op <= 0.0 {
+        return;
+    }
+    let y_start = ((l.y - l.amp.abs() - 0.18).clamp(0.0, 1.0) * (h as f32)).floor() as usize;
+    let scroll = (l.scroll * phase * 2.0).sin() * 0.35 + l.scroll * phase;
+
+    for_each_frame_row_strip(frame, y_start, h, threads, |y0, strip_rgb, strip_tags| {
+        let rows = strip_rgb.len() / w;
+        for ly in 0..rows {
+            let y = y0 + ly;
+            let ny = (y as f32 + 0.5) / (h as f32);
+            let row_off = ly * w;
+
+            for x in 0..w {
+                let nx = (x as f32 + 0.5) / (w as f32);
+                let px = nx * l.freq + scroll;
+                let n0 = fbm_2d(px, 1.7, 3, l.seed);
+                let n1 = ((px * 2.5).sin() * 0.5 + 0.5) * l.detail;
+                let crest = l.y - l.amp * (0.25 + n0 * 0.75) - l.amp * 0.25 * n1;
+                if ny >= crest {
+                    let depth = ((ny - crest) / (1.0 - crest).max(0.05)).clamp(0.0, 1.0);
+                    let rim = 1.0 - smoothstep(0.0, 0.045, ny - crest);
+                    let col = l.color.lerp(l.ridge_color, (rim * 0.85 + (1.0 - depth) * l.fog).min(1.0));
+                    let dst = Rgb::from_arr(strip_rgb[row_off + x]);
+                    strip_rgb[row_off + x] = dst.lerp(col, op).to_arr();
+                    if op >= 0.45 {
+                        strip_tags[row_off + x] = MaterialTag::Stone as u8;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn render_layer_ground(frame: &mut ColorFrame, l: &GroundLayer, phase: f32, threads: usize) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let op = l.opacity.clamp(0.0, 1.0);
+    if op <= 0.0 {
+        return;
+    }
+    let y_start = ((l.y - 0.12).clamp(0.0, 1.0) * (h as f32)).floor() as usize;
+    let wind_wave = phase * TAU * 2.0;
+
+    for_each_frame_row_strip(frame, y_start, h, threads, |y0, strip_rgb, strip_tags| {
+        let rows = strip_rgb.len() / w;
+        for ly in 0..rows {
+            let y = y0 + ly;
+            let ny = (y as f32 + 0.5) / (h as f32);
+            let row_off = ly * w;
+
+            for x in 0..w {
+                let nx = (x as f32 + 0.5) / (w as f32);
+                let contour = l.y + 0.025 * (nx * 4.5).sin() + 0.02 * (fbm_2d(nx * 5.0, 2.3, 2, l.seed) - 0.5);
+                if ny < contour - 0.03 {
+                    continue;
+                }
+                let sway = (nx * 18.0 - wind_wave).sin() * l.wind;
+                let blade = ((nx * 90.0 + sway * 2.2).sin() * 0.5 + 0.5)
+                    * ((ny * 44.0).cos() * 0.5 + 0.5);
+                let in_grass_tuft = l.grass > 0.05 && ny >= contour - 0.025 * l.grass && blade > 0.50;
+                if ny >= contour || in_grass_tuft {
+                    let depth = ((ny - contour) / (1.0 - contour).max(0.05)).clamp(0.0, 1.0);
+                    let mut col = l.rim_color.lerp(l.color, smoothstep(0.0, 0.35, depth));
+                    let mut tag = MaterialTag::Solid;
+                    if l.grass > 0.05 && (in_grass_tuft || depth < 0.55) {
+                        col = col.lerp(l.grass_color, (blade * l.grass).clamp(0.0, 1.0));
+                        tag = MaterialTag::Grass;
+                    }
+                    if l.snow > 0.0 {
+                        let snow_n = fbm_2d(nx * 12.0, ny * 12.0, 2, l.seed ^ 0x99);
+                        let snow_k = ((1.0 - depth * 0.45) * l.snow * (0.6 + 0.4 * snow_n)).clamp(0.0, 1.0);
+                        col = col.lerp(Rgb::new(0.88, 0.94, 1.05), snow_k);
+                        if snow_k > 0.45 {
+                            tag = MaterialTag::Snow;
+                        }
+                    }
+                    let dst = Rgb::from_arr(strip_rgb[row_off + x]);
+                    strip_rgb[row_off + x] = dst.lerp(col, op).to_arr();
+                    if op >= 0.45 {
+                        strip_tags[row_off + x] = tag as u8;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn eval_pattern_value(l: &PatternLayer, u: f32, v: f32, phase: f32) -> (f32, MaterialTag) {
+    let sc = l.scale.max(0.5);
+    let cyc = l.speed.round();
+    let ang = phase * TAU * cyc;
+    match l.kind {
+        PatternKind::Checker => {
+            let ix = ((u * sc + phase * cyc * 2.0).floor() as i32).rem_euclid(2);
+            let iy = ((v * sc).floor() as i32).rem_euclid(2);
+            (if (ix ^ iy) == 0 { 0.0 } else { 1.0 }, MaterialTag::Solid)
+        }
+        PatternKind::Brick => {
+            let row = (v * sc).floor();
+            let shift = if (row as i32).rem_euclid(2) == 1 { 0.5 } else { 0.0 };
+            let bx = (u * sc * 0.6 + shift).fract();
+            let by = (v * sc).fract();
+            let mortar = bx < 0.06 || by < 0.10;
+            (if mortar { 0.0 } else { 0.85 }, MaterialTag::Stone)
+        }
+        PatternKind::Wood => {
+            let grain = ((v * sc * 2.4 + 1.8 * fbm_2d(u * sc * 0.5, v * sc * 2.0, 3, l.seed)).sin()
+                * 0.5
+                + 0.5)
+                .clamp(0.0, 1.0);
+            (grain, MaterialTag::Wood)
+        }
+        PatternKind::Water => {
+            let wv = ((u * sc * 3.0 + ang).sin() * (v * sc * 4.0 - ang).cos()) * 0.5 + 0.5;
+            let n = fbm_2d(u * sc, v * sc + (ang.sin() * 0.35), 2, l.seed);
+            ((0.55 * wv + 0.45 * n).clamp(0.0, 1.0), MaterialTag::Water)
+        }
+        PatternKind::Clouds => {
+            let drift_x = ang.cos() * 0.65;
+            let drift_y = ang.sin() * 0.35;
+            let d = fbm_2d(u * sc + drift_x, v * sc + drift_y, 4, l.seed);
+            (smoothstep(0.32, 0.78, d), MaterialTag::Sky)
+        }
+        PatternKind::Nebula => {
+            let warp = fbm_2d(u * sc * 0.8 + ang.cos() * 0.25, v * sc * 0.8 + ang.sin() * 0.25, 3, l.seed);
+            let val = fbm_2d(u * sc + warp * 1.4, v * sc - warp * 1.1, 4, l.seed ^ 0x77);
+            (smoothstep(0.22, 0.86, val), MaterialTag::Sky)
+        }
+        PatternKind::Circuit => {
+            let gx = (u * sc * 2.0).fract();
+            let gy = (v * sc * 2.0).fract();
+            let ix = (u * sc * 2.0).floor() as i32;
+            let iy = (v * sc * 2.0).floor() as i32;
+            let cell_h = hash_to_unit_f32(hash2i(ix, iy, l.seed));
+            let line = gx < 0.08 || gy < 0.08;
+            let pulse = 0.55 + 0.45 * (ang + cell_h * TAU).sin();
+            (if line { pulse } else { 0.0 }, MaterialTag::Solid)
+        }
+        PatternKind::Waves => {
+            let bands = (((u * sc + v * sc * 0.5) * TAU * 0.5 - ang).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            (bands, MaterialTag::Water)
+        }
+        PatternKind::Plasma => {
+            let a = (u * sc * 2.0 + ang).sin();
+            let b = (v * sc * 2.0 - ang).cos();
+            let c = ((u + v) * sc * 1.6 + ang).sin();
+            let val = ((a + b + c) / 3.0) * 0.5 + 0.5;
+            (val.clamp(0.0, 1.0), MaterialTag::Firefly)
+        }
+    }
+}
+
+fn render_layer_pattern(frame: &mut ColorFrame, l: &PatternLayer, phase: f32, threads: usize) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let op = l.opacity.clamp(0.0, 1.0);
+    if op <= 0.0 || l.w <= 0.0 || l.h <= 0.0 {
+        return;
+    }
+    let y0 = (l.y.clamp(0.0, 1.0) * (h as f32)).floor() as usize;
+    let y1 = ((l.y + l.h).clamp(0.0, 1.0) * (h as f32)).ceil() as usize;
+    let x0 = (l.x.clamp(0.0, 1.0) * (w as f32)).floor() as usize;
+    let x1 = ((l.x + l.w).clamp(0.0, 1.0) * (w as f32)).ceil() as usize;
+    let gain = 1.0 + l.glow.max(0.0);
+
+    for_each_frame_row_strip(frame, y0, y1, threads, |row_base, strip_rgb, strip_tags| {
+        let rows = strip_rgb.len() / w;
+        for ly in 0..rows {
+            let y = row_base + ly;
+            let ny = (y as f32 + 0.5) / (h as f32);
+            let v = ((ny - l.y) / l.h.max(1e-4)).clamp(0.0, 1.0);
+            let row_off = ly * w;
+            for x in x0..x1 {
+                let nx = (x as f32 + 0.5) / (w as f32);
+                let u = ((nx - l.x) / l.w.max(1e-4)).clamp(0.0, 1.0);
+                let (t, tag) = eval_pattern_value(l, u, v, phase);
+                let col = l.color_a.lerp(l.color_b, t).scale(gain);
+                let dst = Rgb::from_arr(strip_rgb[row_off + x]);
+                strip_rgb[row_off + x] = blend_rgb(dst, col, op, l.blend).to_arr();
+                if op >= 0.45 && matches!(l.blend, BlendMode::Normal) {
+                    strip_tags[row_off + x] = tag as u8;
+                }
+            }
+        }
+    });
+}
+
+fn render_layer_shape2d(frame: &mut ColorFrame, l: &Shape2dLayer, phase: f32) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let op = l.opacity.clamp(0.0, 1.0);
+    if op <= 0.0 || l.rx <= 0.0 || l.ry <= 0.0 {
+        return;
+    }
+    let sx_off = l.sway_amp * (TAU * l.sway_freq.round().max(1.0) * phase + l.phase_offset).sin();
+    let sy_off = l.bob_amp * (TAU * l.bob_freq.round().max(1.0) * phase + l.phase_offset).cos();
+    let cx = l.x + sx_off;
+    let cy = l.y + sy_off;
+    let gain = 1.0 + l.glow.max(0.0);
+    let col = l.color.scale(gain);
+    let pad = 1.0 + l.softness.max(0.05) + if l.kind == Shape2dKind::GlowDisc { 1.5 } else { 0.2 };
+    let x0 = ((cx - l.rx * pad) * (w as f32)).floor().max(0.0) as usize;
+    let x1 = ((cx + l.rx * pad) * (w as f32)).ceil().min(w as f32) as usize;
+    let y0 = ((cy - l.ry * pad) * (h as f32)).floor().max(0.0) as usize;
+    let y1 = ((cy + l.ry * pad) * (h as f32)).ceil().min(h as f32) as usize;
+
+    for y in y0..y1 {
+        let ny = (y as f32 + 0.5) / (h as f32);
+        let dy = (ny - cy) / l.ry;
+        for x in x0..x1 {
+            let nx = (x as f32 + 0.5) / (w as f32);
+            let dx = (nx - cx) / l.rx;
+            let cov = match l.kind {
+                Shape2dKind::Disc => {
+                    let d = (dx * dx + dy * dy).sqrt();
+                    1.0 - smoothstep((1.0 - l.softness.clamp(0.02, 0.98)).max(0.0), 1.0, d)
+                }
+                Shape2dKind::GlowDisc => {
+                    let d = (dx * dx + dy * dy).sqrt();
+                    (-d * d * (2.6 / (0.25 + l.softness))).exp()
+                }
+                Shape2dKind::Rect => {
+                    let m = dx.abs().max(dy.abs());
+                    1.0 - smoothstep((1.0 - l.softness.clamp(0.01, 0.95)).max(0.0), 1.0, m)
+                }
+                Shape2dKind::Ring => {
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let ring_d = (d - 0.82).abs();
+                    let half_w = l.thickness.clamp(0.02, 0.5);
+                    1.0 - smoothstep(half_w * 0.4, half_w, ring_d)
+                }
+            };
+            if cov > 0.002 {
+                let dst = frame.get_rgb(x, y);
+                let out = blend_rgb(dst, col, op * cov, l.blend);
+                frame.set_cell(x, y, out, frame.get_tag(x, y));
+            }
+        }
+    }
+}
+
+fn render_layer_particles(frame: &mut ColorFrame, l: &ParticlesLayer, phase: f32) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let count = l.count.min(1024);
+    let gain = 1.0 + l.glow.max(0.0);
+    let col = l.color.scale(gain);
+    let aspect = (w as f32) / (h as f32).max(1.0) * 0.56;
+    let y_span = (l.y_max - l.y_min).max(0.08);
+    let cyc = l.speed.round().max(1.0);
+
+    for i in 0..count {
+        let h0 = hash_to_unit_f32(hash2i(i as i32, 11, l.seed));
+        let h1 = hash_to_unit_f32(hash2i(i as i32, 29, l.seed));
+        let h2 = hash_to_unit_f32(hash2i(i as i32, 47, l.seed));
+        let h3 = hash_to_unit_f32(hash2i(i as i32, 71, l.seed));
+
+        match l.kind {
+            LayerParticleKind::Snow | LayerParticleKind::Leaves => {
+                let fall = (phase * cyc + h1).rem_euclid(1.0);
+                let py_n = l.y_min + fall * y_span;
+                let px_n = (h0 + l.wind * 0.12 * fall + 0.02 * (phase * TAU * cyc + h2 * TAU).sin())
+                    .rem_euclid(1.0);
+                let rad = (0.0055 + 0.005 * h3) * l.size;
+                let tag = if l.kind == LayerParticleKind::Snow {
+                    MaterialTag::Snow
+                } else {
+                    MaterialTag::Foliage
+                };
+                draw_visual_disc(frame, px_n, py_n, rad, aspect, col, Some(tag), false);
+            }
+            LayerParticleKind::Rain => {
+                let fall = (phase * cyc * 2.0 + h1).rem_euclid(1.0);
+                let py_n = l.y_min + fall * y_span;
+                let px_n = (h0 + l.wind * 0.18 * fall).rem_euclid(1.0);
+                let x = (px_n * (w as f32)) as isize;
+                let y = (py_n * (h as f32)) as isize;
+                let len = (2.0 * l.size).round().clamp(1.0, 5.0) as isize;
+                for s in 0..len {
+                    let rx = x - ((l.wind * s as f32).round() as isize);
+                    let ry = y + s;
+                    if rx >= 0 && rx < (w as isize) && ry >= 0 && ry < (h as isize) {
+                        frame.blend_cell(rx as usize, ry as usize, col, 0.72, MaterialTag::Rain);
+                    }
+                }
+            }
+            LayerParticleKind::Fireflies | LayerParticleKind::Sparks => {
+                let cx_n = (h0 + 0.035 * (phase * TAU * cyc + h2 * TAU).sin()).rem_euclid(1.0);
+                let cy_n = if l.kind == LayerParticleKind::Sparks {
+                    l.y_max - ((phase * cyc + h1).rem_euclid(1.0)) * y_span
+                } else {
+                    l.y_min + h1 * y_span + 0.025 * (phase * TAU * cyc + h3 * TAU).cos()
+                };
+                let pulse = (0.35 + 0.65 * (phase * TAU * cyc * 2.0 + h2 * TAU).sin().max(0.0)).powi(2);
+                let rad = (0.012 + 0.014 * h3) * l.size;
+                draw_visual_disc(
+                    frame,
+                    cx_n,
+                    cy_n,
+                    rad,
+                    aspect,
+                    col.scale(pulse),
+                    Some(MaterialTag::Firefly),
+                    true,
+                );
+            }
+        }
+    }
+}
+
+fn resolve_stamp_inline<'a>(spec: &'a SceneSpec, name: &str) -> Option<&'a SpriteImage> {
+    spec.stamps
+        .iter()
+        .find(|s| s.name == name)
+        .map(|s| &s.sprite)
+}
+
+fn render_custom_layers<'a, F>(
+    spec: &SceneSpec,
+    frame_idx: u32,
+    phase: f32,
+    threads: usize,
+    scratch: &mut ColorRenderScratch,
+    resolve_sprite: &F,
+) where
+    F: Fn(&str) -> Option<&'a SpriteImage> + Sync,
+{
+    scratch.frame.clear(Rgb::BLACK, MaterialTag::Sky);
+    let w = spec.render.width as usize;
+    let has_3d = !spec.primitives.is_empty() || spec.biome.kind != BiomeKind::None;
+    let accel = has_3d.then(|| SceneAccel::compile(spec));
+    let mut rendered_3d = false;
+
+    for layer in &spec.layers {
+        match layer {
+            LayerSpec::Sky(sky) => render_layer_sky(&mut scratch.frame, sky, phase, threads),
+            LayerSpec::Ridge(ridge) => render_layer_ridge(&mut scratch.frame, ridge, phase, threads),
+            LayerSpec::Ground(ground) => {
+                render_layer_ground(&mut scratch.frame, ground, phase, threads)
+            }
+            LayerSpec::Pattern(pat) => render_layer_pattern(&mut scratch.frame, pat, phase, threads),
+            LayerSpec::Shape2d(sh) => render_layer_shape2d(&mut scratch.frame, sh, phase),
+            LayerSpec::Sprite(sp) => {
+                let sprite_ref =
+                    resolve_stamp_inline(spec, &sp.asset).or_else(|| resolve_sprite(&sp.asset));
+                if let Some(sprite) = sprite_ref {
+                    let sx_off = sp.sway_amp
+                        * (TAU * sp.sway_freq.round().max(1.0) * phase + sp.phase_offset).sin();
+                    let sy_off = sp.bob_amp
+                        * (TAU * sp.bob_freq.round().max(1.0) * phase + sp.phase_offset).cos();
+                    scratch.frame.blit_sprite(
+                        sprite,
+                        BlitOpts {
+                            x: sp.x + sx_off,
+                            y: sp.y + sy_off,
+                            scale: sp.scale,
+                            raw_pixels: sp.raw_pixels,
+                            anchor: sp.anchor,
+                            flip_x: sp.flip_x,
+                            flip_y: sp.flip_y,
+                            tint: sp.tint,
+                            opacity: sp.opacity,
+                            blend: sp.blend,
+                            glow: sp.glow,
+                            epx: sp.epx,
+                            tag_override: None,
+                        },
+                    );
+                }
+            }
+            LayerSpec::WaterMirror(wm) => {
+                let water_y = ((spec.render.height as f32) * wm.y).round() as usize;
+                let water_y = water_y.clamp(2, spec.render.height.saturating_sub(2) as usize);
+                let ripple_scale = wm.ripple_amp / 0.012;
+                let glint_col = Rgb::new(1.35, 1.45, 1.55);
+                let _ = w;
+                parallel_water_reflection_ex(
+                    &mut scratch.frame,
+                    water_y,
+                    threads,
+                    phase,
+                    wm.sun_x,
+                    glint_col,
+                    wm.tint,
+                    wm.glint,
+                    wm.darken,
+                    ripple_scale,
+                    wm.ripple_freq,
+                    wm.speed,
+                );
+            }
+            LayerSpec::Particles(pt) => render_layer_particles(&mut scratch.frame, pt, phase),
+            LayerSpec::Sdf3d(s) => {
+                if let Some(ac) = accel.as_ref() {
+                    render_color_sdf_into(
+                        spec,
+                        ac,
+                        frame_idx,
+                        threads,
+                        s.bg_transparent,
+                        s.opacity,
+                        &mut scratch.frame,
+                    );
+                    rendered_3d = true;
+                }
+            }
+        }
+    }
+
+    if !rendered_3d {
+        if let Some(ac) = accel.as_ref() {
+            render_color_sdf_into(
+                spec,
+                ac,
+                frame_idx,
+                threads,
+                !spec.layers.is_empty(),
+                1.0,
+                &mut scratch.frame,
+            );
+        }
+    }
+
+    let post = PostParams {
+        bloom_threshold: spec.atmosphere.bloom_threshold,
+        bloom_strength: spec.atmosphere.bloom_strength,
+        tight_radius: 2,
+        wide_radius: 7,
+        haze_strength: spec.atmosphere.haze_strength,
+        haze_color: Rgb::new(0.10, 0.14, 0.22),
+    };
+    apply_bloom_and_haze(&mut scratch.frame, &mut scratch.post, &post);
+}
+
+/// Deterministically render frame `frame_idx` of a `pipeline color` `.bscene` into `scratch.frame`,
+/// using `resolve_sprite` for external / AssetBank sprites referenced by `layer sprite`.
+pub fn render_color_frame_with<'a, F>(
     spec: &SceneSpec,
     frame_idx: u32,
     threads: usize,
     scratch: &mut ColorRenderScratch,
-) {
+    resolve_sprite: &F,
+) where
+    F: Fn(&str) -> Option<&'a SpriteImage> + Sync,
+{
     scratch.frame.resize(spec.render.width, spec.render.height);
     let fc = spec.frame_count().max(1);
     let phase = loop_phase(frame_idx % fc, fc);
@@ -1618,7 +2254,20 @@ pub fn render_color_frame(
         ColorPreset::LakesideSeasons => render_lakeside_seasons(spec, phase, workers, scratch),
         ColorPreset::WeatherWaterfall => render_weather_waterfall(spec, phase, workers, scratch),
         ColorPreset::ChristmasTree => render_christmas_tree(spec, phase, workers, scratch),
+        ColorPreset::Custom => {
+            render_custom_layers(spec, frame_idx, phase, workers, scratch, resolve_sprite)
+        }
     }
+}
+
+/// Deterministically render frame `frame_idx` of a `pipeline color` `.bscene` into `scratch.frame`.
+pub fn render_color_frame(
+    spec: &SceneSpec,
+    frame_idx: u32,
+    threads: usize,
+    scratch: &mut ColorRenderScratch,
+) {
+    render_color_frame_with(spec, frame_idx, threads, scratch, &|_| None);
 }
 
 #[cfg(test)]
@@ -1654,6 +2303,49 @@ mod tests {
                 "{preset} loop wrap failed"
             );
         }
+    }
+
+    #[test]
+    fn custom_composable_layers_and_stamps_are_deterministic_and_loop() {
+        let src = r##"
+            pipeline color
+            render { width 160 height 90 fps 30 duration 2.0 loop true }
+            stamp ship {
+                tag solid
+                map "." transparent
+                map "w" "#d8e2ec"
+                map "b" "#3b82f6"
+                map "f" "#ff7b00"
+                row "..w.."
+                row ".wbw."
+                row "wwbww"
+                row ".f.f."
+            }
+            layer sky { top "#060b1c" mid "#102042" horizon "#48265c" stars 0.6 aurora 0.45 moon 0.78 0.2 }
+            layer ridge { y 0.62 amp 0.14 color "#0d1324" ridge_color "#354b6e" }
+            layer ground { y 0.66 grass 0.6 grass_color "#1f6f3b" }
+            layer pattern { kind nebula opacity 0.25 blend add scale 4.0 }
+            layer sprite { asset ship x 0.5 y 0.44 scale 2.0 bob_amp 0.03 glow 0.6 epx true }
+            layer shape2d { kind glow_disc x 0.5 y 0.45 rx 0.08 ry 0.08 color "#ff8822" blend add opacity 0.5 }
+            layer water_mirror { y 0.68 glint 0.6 sun_x 0.78 }
+            layer particles { kind sparks count 24 glow 1.1 }
+        "##;
+        let spec = parse_scene(src).unwrap();
+        let mut s1 = ColorRenderScratch::new(160, 90);
+        let mut s4 = ColorRenderScratch::new(160, 90);
+
+        for f in [0u32, 15, 30, 60] {
+            render_color_frame(&spec, f, 1, &mut s1);
+            render_color_frame(&spec, f, 4, &mut s4);
+            assert_eq!(
+                s1.frame.sha256_srgb_hex(),
+                s4.frame.sha256_srgb_hex(),
+                "custom frame {f} differed between -t 1 and -t 4"
+            );
+        }
+        render_color_frame(&spec, 0, 2, &mut s1);
+        render_color_frame(&spec, 60, 2, &mut s4);
+        assert_eq!(s1.frame.sha256_srgb_hex(), s4.frame.sha256_srgb_hex());
     }
 
     #[test]

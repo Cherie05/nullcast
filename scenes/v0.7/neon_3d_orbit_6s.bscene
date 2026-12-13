@@ -1,0 +1,93 @@
+# Neon 3D Orbit — Starry 2D Backdrop + Full-Color 3D SDF Geometry & Bloom (6s Loop)
+pipeline color
+scene_preset custom
+
+render {
+    width 160
+    height 90
+    fps 30
+    duration 6.0
+    loop true
+    max_steps 88
+    max_dist 48.0
+}
+
+atmosphere {
+    bloom_threshold 0.62
+    bloom_strength 0.95
+    haze_strength 0.10
+}
+
+camera {
+    path orbit
+    pos 0.0 2.35 5.8
+    target 0.0 0.95 0.0
+    fov 54.0
+    radius 5.2
+    bob 0.10
+}
+
+light {
+    dir 0.45 0.82 -0.36
+    color 1.30 1.20 1.05
+    fog_density 0.024
+    ambient 0.22
+    sky_top "#040818"
+    sky_horizon "#1d3562"
+    fog_color "#0e1934"
+}
+
+layer sky {
+    top "#030614"
+    mid "#0c193a"
+    horizon "#243b6b"
+    stars 0.80
+    aurora 0.35
+    aurora_color "#00f5d4"
+}
+
+layer sdf3d {
+    bg_transparent true
+    opacity 1.0
+}
+
+plane {
+    y 0.0
+    color "#14243b"
+    pattern grid
+    roughness 0.22
+}
+
+sphere {
+    pos -1.25 0.95 0.25
+    radius 0.80
+    color "#ff2e6e"
+    roughness 0.15
+}
+
+box {
+    pos 1.15 1.05 -0.10
+    size 1.25 1.25 1.25
+    rot 15 35 0
+    round 0.12
+    color "#00e5ff"
+    emissive 0.12 1.15 1.50
+    roughness 0.25
+}
+
+cylinder {
+    pos 0.0 0.45 -1.45
+    radius 0.55
+    height 0.90
+    color "#fbbf24"
+    roughness 0.35
+    pattern rings
+}
+
+sphere {
+    pos 0.0 1.35 -1.45
+    radius 0.42
+    color "#fef08a"
+    emissive 1.4 0.95 0.25
+    roughness 0.15
+}
