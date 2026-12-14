@@ -28,9 +28,13 @@ jobs:
         run: |
           ./target/release/nullcast assets verify assets_bank
           python3 -B tools/gemini_prompt.py --show-prompt "autumn shrine" > /dev/null
-          ./target/release/nullcast bench scenes/v0.7/cyberpunk_alley_4s.bscene
-          ./target/release/nullcast bench scenes/v0.7/cozy_village_6s.bscene
-          ./target/release/nullcast bench scenes/v0.7/neon_3d_orbit_6s.bscene
+          ./target/release/nullcast bench scenes/v0.9/sunset_fjord_still.bscene --width 160 --height 90 --samples 8
+          ./target/release/nullcast bench scenes/v0.9/rainy_neon_alley_still.bscene --width 160 --height 90 --samples 8
+          ./target/release/nullcast bench scenes/v0.9/studio_glass_and_brass_still.bscene --width 160 --height 90 --samples 8
+          ./target/release/nullcast bench scenes/v0.9/sunlit_atrium_still.bscene --width 160 --height 90 --samples 8
+          ./target/release/nullcast bench archive/scenes/v0.7/cyberpunk_alley_4s.bscene
+          ./target/release/nullcast bench archive/scenes/v0.7/cozy_village_6s.bscene
+          ./target/release/nullcast bench archive/scenes/v0.7/neon_3d_orbit_6s.bscene
           ./target/release/nullcast bench archive/scenes/v0.5/lakeside_seasons_24s.bscene
           ./target/release/nullcast bench archive/scenes/v0.5/weather_waterfall_20s.bscene
           ./target/release/nullcast bench archive/scenes/v0.5/christmas_tree_12s.bscene

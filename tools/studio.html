@@ -193,6 +193,7 @@
       <option value="waterfall">Preset: v0.5 weather_waterfall_20s (color)</option>
       <option value="christmas">Preset: v0.5 christmas_tree_12s (color)</option>
       <option value="neon_3d">Preset: v0.7 neon_3d_crystals (color 3D SDF)</option>
+      <option value="pbr_glass_still">Preset: v0.9 pbr_studio_still (pathtrace PBR)</option>
       <option value="pixel_space">Preset: v0.7 pixel_craft (2D layers + stamp)</option>
       <option value="forest">Preset: v0.1 forest_walk_30s (1bit)</option>
       <option value="rain">Preset: v0.1 loop_rain_4s (1bit)</option>
@@ -379,7 +380,7 @@
     <textarea id="sourceOut"></textarea>
     <div style="font-size:11px;color:var(--muted);">
       Run locally:<br>
-      <code id="cliSample">./target/release/nullcast live scenes/v0.7/cozy_village_6s.bscene --mode ascii-rgb</code>
+      <code id="cliSample">./target/release/nullcast live archive/scenes/v0.7/cozy_village_6s.bscene --mode ascii-rgb</code>
     </div>
   </div>
 </main>
@@ -429,6 +430,25 @@
       camera: { path: "static", pos: [0, 1.5, 4], target: [0, 1.5, 0], speed: 1.0, bob: 0.0, sway: 0.0, fov: 58, radius: 5.0 },
       light: { dir: [0.32, 0.82, -0.48], fog_density: 0.04, fog_bias: 0.2, ambient: 0.2, contrast: 1.15 },
       biome: { kind: "none", seed: 2026, density: 0.5, wind: 0.5, cell_size: 4.5, corridor_width: 2.5 },
+      primitives: []
+    },
+    pbr_glass_still: {
+      name: "studio_glass_and_brass.bscene",
+      scene_preset: "custom",
+      rawSource: `pipeline pathtrace
+render { width 320 height 180 samples 16 max_bounces 4 exposure 1.15 denoise true }
+camera { pos 0 1.9 4.8 target 0 0.9 0 fov 48 aperture 0.025 focus_dist 4.7 }
+light { dir 0.55 0.72 -0.42 cloud_coverage 0.35 }
+plane { y 0 material "marble_veined" roughness 0.14 wetness 0.35 }
+sphere { pos -0.95 0.85 0.15 radius 0.85 color "#eef8ff" transmission 0.92 ior 1.52 roughness 0.03 absorption "#0a322c" }
+torus { pos 1.05 0.78 -0.15 major 0.62 minor 0.22 color "#e6b84c" metallic 0.94 roughness 0.16 }
+box { pos 0 1.4 -1.8 size 3.6 2.8 0.4 material "brick_aged" }
+`,
+      render: { pipeline: "pathtrace", width: 320, height: 180, fps: 30, duration: 1.0, loop: false, dither: "blue", hysteresis: 0.05, reproject: true, max_steps: 180 },
+      atmosphere: { ...DEFAULT_ATMOS },
+      camera: { path: "static", pos: [0, 1.9, 4.8], target: [0, 0.9, 0], speed: 1.0, bob: 0.0, sway: 0.0, fov: 48, radius: 4.8 },
+      light: { dir: [0.55, 0.72, -0.42], fog_density: 0.02, fog_bias: 0.2, ambient: 0.2, contrast: 1.15 },
+      biome: { kind: "none", seed: 1337, density: 0.5, wind: 0.5, cell_size: 4.5, corridor_width: 2.5 },
       primitives: []
     },
     neon_3d: {
@@ -1117,11 +1137,17 @@ layer particles { kind sparks count 28 glow 1.2 color "#ff9e2c" }
   function updateAll() {
     validateState();
     $("sourceOut").value = state.rawSource || buildBsceneText();
-    const isColor = (state.render.pipeline || "1bit") === "color";
-    const dir = isColor ? "scenes/v0.7" : "archive/scenes/v0.1";
+    const pipe = state.render.pipeline || "1bit";
+    const isPathtrace = pipe === "pathtrace";
+    const isColor = pipe === "color" || isPathtrace;
+    const dir = isPathtrace ? "scenes/v0.9" : (pipe === "color" ? "archive/scenes/v0.7" : "archive/scenes/v0.1");
     const mode = isColor ? "ascii-rgb" : "bin";
-    $("cliSample").textContent = `./target/release/nullcast live ${dir}/${state.name || "scene.bscene"} --mode ${mode}`;
-    $("cmdHint").textContent = `nullcast live ... --mode ${mode}`;
+    $("cliSample").textContent = isPathtrace
+      ? `./target/release/nullcast export ${dir}/${state.name || "scene.bscene"} -o out.png --width 1280 --height 720 --samples 24`
+      : `./target/release/nullcast live ${dir}/${state.name || "scene.bscene"} --mode ${mode}`;
+    $("cmdHint").textContent = isPathtrace
+      ? `nullcast export ... -o out.png`
+      : `nullcast live ... --mode ${mode}`;
     syncWasmScene();
     drawPreviews();
   }

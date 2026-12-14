@@ -1,27 +1,33 @@
 # nullcast
 
-**A clean-room, CPU-only 1-bit (`0`/`1`) SDF & 24-bit truecolor atmospheric procedural engine** written in pure Rust (`std` only, zero external crates, `#![forbid(unsafe_code)]`).
+**A clean-room, CPU-only photorealistic path tracer, 1-bit (`0`/`1`) SDF raymarcher, and 24-bit truecolor engine** written in pure Rust (`std` only, zero external crates, `#![forbid(unsafe_code)]`, zero AI weights).
 
-`nullcast` raymarches analytic signed distance fields into 1-bit packed `u64` bitplanes (`v0.1`–`v0.4`), renders layered truecolor atmospheric scenes with separable bloom, haze, and planar reflections (`v0.5`–`v0.6`), and composes full-color 3D SDFs, composable 2D pixel layers, built-in/external stamps (`AssetBank`), lossless `.png` stills, Gemini `.bscene` prompting, and optional MCP (`v0.7`–`v0.8`) — streaming live to your terminal, exporting built-in PNG/256-color GIFs, or running offline in your browser via WebAssembly while staying around **5 MB of runtime RAM** (`160×90`).
+`nullcast` combines a physically based Monte Carlo **path tracer** (`v0.9.0`: multi-bounce GI, glass/water refraction, Cook-Torrance GGX, volumetric sky/clouds/god-rays, triplanar PBR materials, 5-pass Edge-Avoiding À-Trous denoising, and ACES filmic grading for native HD/Full-HD `.png` stills) with composable 2D atmospheric layers, `AssetBank` stamps, color/1-bit 3D SDFs, live DEC Mode 2026 terminal rendering, built-in PNG/GIF89a/PBM/PPM/.bvid exporters, Gemini `.bscene` prompting, and an offline WebAssembly studio.
 
 ---
 
-## Live Output Gallery — Engine v0.8.0 (Asset Bank, Color 3D & Pixel Layers)
+## Live Output Gallery — Engine v0.9.0 (CPU Still Path Tracer, `1280×720` PNG)
 
-Rendered 100% offline on CPU by **`nullcast`** (`v0.8.0`) using built-in `assets.rs` + `assets_bank/` pixel stamps, composable 2D layers, color 3D SDFs, dual-radius bloom, and zero-dependency GIF89a / PNG exporters:
+Rendered 100% locally on CPU (`target/release/nullcast`, zero GPUs, zero external crates, zero external textures) at **`1280×720`** using **~56.3–56.5 MB peak RAM** (`121.2 MB` at `1920×1080`):
 
-| Cyberpunk Alley (`v0.7/cyberpunk_alley_4s.bscene`) | Cozy Village (`v0.7/cozy_village_6s.bscene`) | Neon 3D Orbit (`v0.7/neon_3d_orbit_6s.bscene`) |
-| :---: | :---: | :---: |
-| ![Cyberpunk Alley](assets/v0.8/cyberpunk_alley.gif) | ![Cozy Village](assets/v0.8/cozy_village.gif) | ![Neon 3D Orbit](assets/v0.8/neon_3d_orbit.gif) |
-| **357.2 fps** (`160×90`, **5.3 MB RSS**) · [`320×180` GIF](assets/v0.8/cyberpunk_alley.gif) · [`640×360` PNG](assets/v0.8/cyberpunk_alley.png) | **278.9 fps** (`160×90`, `720p` PNG in `179 ms`) · [`320×180` GIF](assets/v0.8/cozy_village.gif) · [`640×360` PNG](assets/v0.8/cozy_village.png) | **80.0 fps** (`160×90`, color 3D SDF + glow) · [`320×180` GIF](assets/v0.8/neon_3d_orbit.gif) · [`640×360` PNG](assets/v0.8/neon_3d_orbit.png) |
+| Sunset Mountain Fjord (`sunset_fjord_still.bscene`) | Rainy Neon Alley (`rainy_neon_alley_still.bscene`) |
+| :---: | :---: |
+| ![Sunset Mountain Fjord 720p CPU path-traced PNG](assets/v0.9/sunset_fjord.png) | ![Rainy Neon Cobblestone Alley 720p CPU path-traced PNG](assets/v0.9/rainy_neon_alley.png) |
+| **Terrain FBM + Snow + `water_plane` Refraction** (`24 spp`, `204.9 s`, `56.3 MB` RSS) · Rayleigh sunset sky, soft volumetric clouds & pond reflection · [`sunset_fjord_still.bscene`](scenes/v0.9/sunset_fjord_still.bscene) | **Wet `cobble_wet` + `brick_aged` PBR & Neon Glow** (`36 spp`, `142.9 s`, `56.3 MB` RSS) · Specular neon puddles, volumetric fog portal & metallic bollards · [`rainy_neon_alley_still.bscene`](scenes/v0.9/rainy_neon_alley_still.bscene) |
 
-*(Native `.bscene` text recipes live in [`scenes/v0.7/`](scenes/v0.7/), and ready-to-share GIFs & crisp `640×360` `.png` stills live in [`assets/v0.8/`](assets/v0.8/).)*
+| Studio Glass & Brushed Brass (`studio_glass_and_brass_still.bscene`) | Sunlit Marble Atrium (`sunlit_atrium_still.bscene`) |
+| :---: | :---: |
+| ![Studio Crystal Glass and Brass Torus 720p PNG](assets/v0.9/studio_glass_and_brass.png) | ![Sunlit Concrete and Marble Atrium 720p PNG](assets/v0.9/sunlit_atrium.png) |
+| **Snell Refraction, Beer-Lambert Glass & GGX Brass** (`40 spp`, `140.9 s`, `56.5 MB` RSS) · Thin-lens bokeh DoF, `marble_veined` floor & `wood_oak` backdrop · [`studio_glass_and_brass_still.bscene`](scenes/v0.9/studio_glass_and_brass_still.bscene) | **Volumetric `god_rays`, Colonnade GI & Reflecting Pool** (`32 spp`, `136.9 s`, `56.4 MB` RSS) · Repeating `concrete_rough` columns, wet marble & mirror pool · [`sunlit_atrium_still.bscene`](scenes/v0.9/sunlit_atrium_still.bscene) |
 
-*(Earlier engine generations — **`v0.6.0`**, **`v0.5.0`**, **`v0.4.0`**, **`v0.2.0`**, and **`v0.1.0`** — live in [`archive/`](archive/) and [Archive: Earlier Versions](#archive-earlier-versions-v060-v050-v040-v020--v010) below.)*
+*(Earlier engine generations — **`v0.8.0`**, **`v0.6.0`**, **`v0.5.0`**, **`v0.4.0`**, **`v0.2.0`**, and **`v0.1.0`** — live in [`archive/`](archive/) and [Archive: Earlier Versions](#archive-earlier-versions-v080-v060-v050-v040-v020--v010) below.)*
 
 ---
 
 ## Core Architecture
+
+- **CPU Monte Carlo Path Tracer & Wavelet Denoiser (`src/pathtrace.rs`, `src/denoise.rs`, `src/post.rs`):** Supports `pipeline pathtrace` up to `1920×1080` (`2,500,000` still pixels) with Halton + Cranley-Patterson sub-pixel QMC sampling, thin-lens bokeh DoF, Cook-Torrance GGX + Fresnel-Schlick + clearcoat BRDF, dielectric Snell refraction + Beer absorption (`sphere`, `water_plane` with underwater `skip_water`), 4-octave FBM `terrain`, `torus`, `round_cone`, 3D procedural bump mapping, Welford adaptive stopping, direct sun + emissive NEE, Rayleigh/Mie clouds + `god_rays`, 3×3 normal-guarded despeckle, 5-pass Edge-Avoiding À-Trous denoising, HDR bloom, and Narkowicz ACES filmic grading with `-t 1 == -t 4` bit-exact SHA-256 parity.
+- **5 Built-In Seamless Triplanar PBR Material Packs (`src/assets.rs`):** Procedurally generates tileable `128×128` albedo/roughness/bump maps in memory (`concrete_rough`, `wood_oak`, `cobble_wet`, `marble_veined`, `brick_aged`), plus sandboxed loading of external `materials` `.png` texture packs from `assets_bank/manifest.json`.
 
 - **Truecolor Atmospheric Painter & Post-Process (`src/color.rs`, `src/layers.rs`, `src/post.rs`):** Supports `pipeline color` scenes across `150×42`, `160×90`, and native `1280×720` with layered 1D/2D `fbm` heightfields, Bezier trunks/grass/garlands, planar water reflections, deterministic phase-looping particles, O(1) `[f64; 3]` sliding-window separable box blur, HDR highlight bloom, and bit-identical `-t 1 == -t 4` threading via `std::thread::scope`.
 - **Tile-Streaming Analytic SDF Kernel (`src/sdf.rs`, `src/accel.rs`, `src/render.rs`):** Renders `64×32` cache-resident tiles via work-stealing threads, over-relaxed sphere tracing (`omega = 1.2` with safe step-back fallback), pixel-cone termination, soft penumbra shadows, and 3-tap AO. Bounded primitives use a contiguous pre-order flat BVH (`left = parent + 1`), while infinite `forest`, `tunnel`, `rain`, and `monolith` biomes use seam-free `3×3` cell-hashed domain repetition.
@@ -66,44 +72,44 @@ Build with the cgroup-capped low-RAM wrapper (or `CARGO_BUILD_JOBS=2`):
 ./scripts/safe-cargo.sh build --release
 ```
 
-### Live Terminal Playback
+### Render Photorealistic HD Stills, Live Terminal Playback & Exports
 
 ```bash
-# Latest v0.8.0 scenes (composable layers, AssetBank stamps & color 3D SDFs)
-./target/release/nullcast live scenes/v0.7/cyberpunk_alley_4s.bscene --mode ascii-rgb
-./target/release/nullcast live scenes/v0.7/cozy_village_6s.bscene --mode half
-./target/release/nullcast live scenes/v0.7/neon_3d_orbit_6s.bscene --mode ascii-rgb
+# Latest v0.9.0 photorealistic path-traced 720p & Full-HD 1080p PNG stills
+./target/release/nullcast export scenes/v0.9/sunset_fjord_still.bscene -o fjord_720p.png --threads 4
+./target/release/nullcast export scenes/v0.9/studio_glass_and_brass_still.bscene -o studio_1080p.png --width 1920 --height 1080 --samples 24 --threads 4
+./target/release/nullcast export scenes/v0.9/rainy_neon_alley_still.bscene -o alley_720p.png --samples 36 --exposure 1.40
 
-# Archived v0.5/v0.6 color atmospheric scenes
+# Quick terminal preview of a pathtrace scene or v0.7/v0.8 interactive loop playback
+./target/release/nullcast live scenes/v0.9/rainy_neon_alley_still.bscene --mode half --width 160 --height 90
+./target/release/nullcast live archive/scenes/v0.7/cyberpunk_alley_4s.bscene --mode ascii-rgb
+./target/release/nullcast live archive/scenes/v0.7/cozy_village_6s.bscene --mode half
+./target/release/nullcast live archive/scenes/v0.7/neon_3d_orbit_6s.bscene --mode ascii-rgb
+
+# Archived v0.5/v0.6 color atmospheric & v0.1-v0.4 1-bit SDF scenes
 ./target/release/nullcast live archive/scenes/v0.5/christmas_tree_12s.bscene --mode ascii-rgb
-./target/release/nullcast live archive/scenes/v0.5/lakeside_seasons_24s.bscene --mode ascii-rgb
-./target/release/nullcast live archive/scenes/v0.5/weather_waterfall_20s.bscene --mode half
-
-# Archived 1-bit SDF scenes (pure 0/1 mode & 8x density Braille mode)
 ./target/release/nullcast live archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene --mode bin
 ./target/release/nullcast live archive/scenes/v0.4/citadel_short_film_12s.bscene --mode braille --width 256 --height 144
-./target/release/nullcast live archive/scenes/v0.1/loop_tunnel_4s.bscene --mode half --width 128 --height 72
 ```
 
-### Bake, Export PNG/GIF/PPM/ANSI, Gemini Prompting & Diagnostics
+### Hot-Reload Watch, GIF/PPM Exports, Gemini Prompting & Diagnostics
 
 ```bash
-# Live hot-reload while editing color or 1-bit .bscene files
-./target/release/nullcast watch scenes/v0.7/cyberpunk_alley_4s.bscene --mode ascii-rgb
+# Live hot-reload while editing pathtrace, color, or 1-bit .bscene files
+./target/release/nullcast watch archive/scenes/v0.7/cyberpunk_alley_4s.bscene --mode ascii-rgb
 
-# Export a lossless 24-bit PNG still (or 720p HD!), 256-color/1-bit GIF, or stream P6 PPM
-./target/release/nullcast export scenes/v0.7/cozy_village_6s.bscene -o village_hd.png --width 1280 --height 720
-./target/release/nullcast export scenes/v0.7/cyberpunk_alley_4s.bscene -o alley.gif --scale 2 --loop
-./target/release/nullcast export archive/scenes/v0.5/christmas_tree_12s.bscene -o tree.gif --scale 2 --loop
-./target/release/nullcast export scenes/v0.7/cyberpunk_alley_4s.bscene -o - --threads 4 > stream.ppm
+# Export lossless 24-bit PNG stills, 256-color/1-bit GIFs, or stream P6 PPM
+./target/release/nullcast export archive/scenes/v0.7/cozy_village_6s.bscene -o village_hd.png --width 1280 --height 720
+./target/release/nullcast export archive/scenes/v0.7/cyberpunk_alley_4s.bscene -o alley.gif --scale 2 --loop
+./target/release/nullcast export archive/scenes/v0.7/cyberpunk_alley_4s.bscene -o - --threads 4 > stream.ppm
 
-# Browse built-in & external pixel stamps or verify assets_bank/
+# Browse built-in & external pixel stamps / PBR packs or verify assets_bank/
 ./target/release/nullcast assets list
 ./target/release/nullcast assets verify assets_bank
 
-# Generate a .bscene recipe using Gemini prompting (zero pip packages; --show-prompt works without API key)
-python3 tools/gemini_prompt.py --show-prompt "autumn shrine beside a glowing lake"
-# GEMINI_API_KEY=... python3 tools/gemini_prompt.py "moonlit cyberpunk alley" -o alley.png --width 640 --height 360
+# Generate a photoreal pathtrace .bscene recipe using Gemini prompting (zero pip packages)
+python3 tools/gemini_prompt.py --show-prompt "autumn mountain temple beside a calm lake"
+# GEMINI_API_KEY=... python3 tools/gemini_prompt.py "moonlit marble temple beside a pool" -o temple.png --width 1280 --height 720 --samples 24
 
 # Optional MCP stdio server for AI-assisted scene prompting (Antigravity / Claude Desktop / Cursor)
 ./target/release/nullcast mcp --asset-dir assets_bank --out-dir ./nullcast_out
@@ -115,35 +121,31 @@ ffmpeg -i clip.mp4 -vf scale=160:90 -f image2pipe -vcodec ppm - | \
 # Stream bake -> stdin inspect / pipe playback in O(1) memory
 ./target/release/nullcast bake archive/scenes/v0.4/skyline_colonnade_loop_6s.bscene -o - | ./target/release/nullcast inspect-bvid -
 
-# Build optional offline WASM engine (1bit + color) for tools/studio.html
+# Build optional offline WASM engine (pathtrace + color + 1bit) for tools/studio.html
 ./scripts/build-wasm.sh
 
-# Bake to streaming .bvid (v2 adaptive tile codec default, or --codec v1)
+# Bake & play streaming .bvid (v2 adaptive tile codec default, or --codec v1)
 ./target/release/nullcast bake archive/scenes/v0.1/forest_walk_30s.bscene -o forest.bvid
-
-# Stream playback in bin/braille/half/sixel/kitty (--sync auto skips DEC 2026 inside tmux/screen/zellij)
 ./target/release/nullcast play forest.bvid --mode bin --loop
 
-# Export diagnostic 1-bit .pbm passes (depth.pbm, luma.pbm, dither.pbm)
+# Export diagnostic 1-bit .pbm passes & check -t 1 == -t 4 SHA-256 determinism
 ./target/release/nullcast inspect archive/scenes/v0.4/citadel_short_film_12s.bscene --frame 150 --out-dir diag/
-
-# Measure live frame time, bake speed, compression, and -t 1 == -t 4 SHA-256 determinism
-./target/release/nullcast bench scenes/v0.7/cyberpunk_alley_4s.bscene
+./target/release/nullcast bench scenes/v0.9/sunset_fjord_still.bscene --width 160 --height 90 --samples 8
+./target/release/nullcast bench archive/scenes/v0.7/cyberpunk_alley_4s.bscene
 ```
 
-See [COMMANDS.md](COMMANDS.md) for all flags, interactive key bindings, and multi-shot timeline syntax.
+See [COMMANDS.md](COMMANDS.md) for all flags, interactive key bindings, `pipeline pathtrace` syntax, and multi-shot timelines.
 
 ### AI-Assisted Prompting Only (Gemini or Optional `nullcast mcp`)
 
 `nullcast` contains **zero AI weights or neural inference** — all pixel synthesis happens deterministically on your CPU. You can use AI strictly to **prompt/author `.bscene` text recipes**, choosing either direct Gemini prompting or optional MCP:
 
 1. **Direct Gemini Prompting (Recommended right now, zero MCP setup):**
-   - **Gemini Web / AI Studio (no API key needed):** Copy the ready-to-use prompt guide in [`prompts/GEMINI_PROMPT.md`](prompts/GEMINI_PROMPT.md) (or print a filled prompt via `python3 tools/gemini_prompt.py --show-prompt "autumn shrine by a lake"`), paste Gemini's `.bscene` output into `scene.bscene`, and run `./target/release/nullcast export scene.bscene -o scene.png --width 640 --height 360 --frame 30`.
+   - **Gemini Web / AI Studio (no API key needed):** Copy the ready-to-use prompt guide in [`prompts/GEMINI_PROMPT.md`](prompts/GEMINI_PROMPT.md) (or print a filled prompt via `python3 tools/gemini_prompt.py --show-prompt "autumn shrine by a lake"`), paste Gemini's `.bscene` output into `scene.bscene`, and run `./target/release/nullcast export scene.bscene -o scene.png --width 1280 --height 720 --samples 24`.
    - **Gemini API (zero third-party Python packages, stdlib only):**
      ```bash
      export GEMINI_API_KEY="your-key"
-     python3 tools/gemini_prompt.py "moonlit cyberpunk alley with puddles" -o out/alley.png --width 640 --height 360 --scene-out out/alley.bscene
-     ./target/release/nullcast export out/alley.bscene -o out/alley.gif --scale 2 --loop
+     python3 tools/gemini_prompt.py "moonlit cyberpunk alley with puddles" -o out/alley.png --width 1280 --height 720 --samples 24 --scene-out out/alley.bscene
      ```
 2. **Optional MCP Server (`nullcast mcp` — also prompting-only):** Add this entry to an MCP-capable client (Antigravity, Claude Desktop, Cursor) if you want the model to discover `assets_bank/` stamps, validate `.bscene` recipes, and invoke CPU `.png`/`.gif` exports directly:
    ```json
@@ -165,9 +167,13 @@ Measured with `./bench.sh` (release build, `./scripts/safe-cargo.sh`, zero exter
 
 | Engine | Scene | Resolution | Frames | Live Rate | Multi-Thread (`-t 4`) | Output / Compression | `-t 1 == -t 4` SHA-256 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `v0.8.0` | `scenes/v0.7/cyberpunk_alley_4s.bscene` | `160×90` | `120 @ 30fps` | `357.2 fps` (`2.80 ms/f`) | `0.34 s` (render 120f) | `102,494 B/f` `ascii-rgb` · `5.2M` RSS | Match |
-| `v0.8.0` | `scenes/v0.7/cozy_village_6s.bscene` | `160×90` | `180 @ 30fps` | `278.9 fps` (`3.59 ms/f`) | `0.63 s` (render 180f) | `720p PNG` in `179.5 ms` (`48.3 MB` RSS) | Match |
-| `v0.8.0` | `scenes/v0.7/neon_3d_orbit_6s.bscene` | `160×90` | `180 @ 30fps` | `80.0 fps` (`12.50 ms/f`) | `2.24 s` (render 180f) | Color 3D SDF + shadows + grid + bloom | Match |
+| `v0.9.0` | `scenes/v0.9/sunset_fjord_still.bscene` | `1280×720` | `1 @ 24 spp` | — (HD still) | `204.89 s` (`-t 4`) | `2.77 MB` lossless PNG · `56.3 MB` RSS | Match |
+| `v0.9.0` | `scenes/v0.9/rainy_neon_alley_still.bscene` | `1280×720` | `1 @ 36 spp` | — (HD still) | `142.89 s` (`-t 4`) | `2.77 MB` lossless PNG · `56.3 MB` RSS | Match |
+| `v0.9.0` | `scenes/v0.9/studio_glass_and_brass_still.bscene` | `1280×720` | `1 @ 40 spp` | — (HD still) | `140.95 s` (`-t 4`) | `2.77 MB` lossless PNG · `56.5 MB` RSS | Match |
+| `v0.9.0` | `scenes/v0.9/sunlit_atrium_still.bscene` | `1280×720` | `1 @ 32 spp` | — (HD still) | `136.93 s` (`-t 4`) | `2.77 MB` lossless PNG · `56.4 MB` RSS | Match |
+| `v0.8.0` | `archive/scenes/v0.7/cyberpunk_alley_4s.bscene` | `160×90` | `120 @ 30fps` | `357.2 fps` (`2.80 ms/f`) | `0.34 s` (render 120f) | `102,494 B/f` `ascii-rgb` · `5.2M` RSS | Match |
+| `v0.8.0` | `archive/scenes/v0.7/cozy_village_6s.bscene` | `160×90` | `180 @ 30fps` | `278.9 fps` (`3.59 ms/f`) | `0.63 s` (render 180f) | `720p PNG` in `179.5 ms` (`48.3 MB` RSS) | Match |
+| `v0.8.0` | `archive/scenes/v0.7/neon_3d_orbit_6s.bscene` | `160×90` | `180 @ 30fps` | `80.0 fps` (`12.50 ms/f`) | `2.24 s` (render 180f) | Color 3D SDF + shadows + grid + bloom | Match |
 | `v0.6.0` | `archive/scenes/v0.5/christmas_tree_12s.bscene` | `160×90` | `360 @ 30fps` | `255.8 fps` (`3.91 ms/f`) | `1.41 s` (render 360f) | `51,403 B/f` `ascii-rgb` · `3.6M` GIF | Match |
 | `v0.5.0` | `archive/scenes/v0.5/lakeside_seasons_24s.bscene` | `160×90` | `720 @ 30fps` | `308.1 fps` (`3.25 ms/f`) | `2.44 s` (render 720f) | `23,068 B/f` `ascii-rgb` · `5.3M` GIF | Match |
 | `v0.5.0` | `archive/scenes/v0.5/weather_waterfall_20s.bscene` | `160×90` | `600 @ 30fps` | `469.2 fps` (`2.13 ms/f`) | `1.31 s` (render 600f) | `35,203 B/f` `ascii-rgb` · `4.3M` GIF | Match |
@@ -180,7 +186,7 @@ Measured with `./bench.sh` (release build, `./scripts/safe-cargo.sh`, zero exter
 | `v0.1.0` | `archive/scenes/v0.1/loop_tunnel_4s.bscene` | `128×36` | `120 @ 30fps` | `438.7 fps` (`2.28 ms/f`) | `0.28 s` (bake) | `22,905 B` `.bvid` (`3.02×`) | Match |
 | `v0.1.0` | `archive/scenes/v0.1/monolith_orbit_10s.bscene` | `128×36` | `300 @ 30fps` | `76.4 fps` (`13.09 ms/f`) | `3.81 s` (bake) | `25,703 B` `.bvid` (`6.72×`) | Match |
 
-Peak RSS measurements (`/usr/bin/time -v`): **~4.9–5.3 MB** at `160×90` (`5,332 KB` benching `cyberpunk_alley_4s`, `5,040 KB` benching `lakeside_seasons`, `4,896 KB` exporting `320×180` GIF), **~4.2–4.8 MB** for 900-frame `1bit` bakes (`4,192 KB` at `128×36`, `4,820 KB` at `256×144`), and **`48,252 KB`** (~47 MB) when exporting native `1280×720` HD PNG stills.
+Peak RSS measurements (`/usr/bin/time -v`): **~4.9–5.3 MB** at `160×90` (`color` loops), **~4.2–4.8 MB** for 900-frame `1bit` bakes, **`48.3 MB`** for non-pathtraced `1280×720` PNG export, **`56.3–56.5 MB`** (`57,612–57,880 KB`) for full Monte Carlo path-traced `1280×720` PNG export, and **`121.2 MB`** (`124,144 KB`) for **`1920×1080` Full-HD** path-traced PNG export (`--samples 8`).
 
 ---
 
@@ -207,22 +213,24 @@ Or run workspace unit & integration tests (including codec hardening & WASM ABI)
 Cargo.toml                 # Zero external dependencies; thin LTO release profile
 assets_bank/               # Sample external starter pack (manifest.json + .stamp sprites)
 assets/
-  v0.8/                    # v0.8.0 asset-bank, color 3D SDF & composable layer GIF/PNG renders
+  v0.9/                    # v0.9.0 photorealistic 1280x720 path-traced PNG showcase stills
 scenes/
-  v0.7/                    # v0.7/v0.8 composable 2D layers, stamps & color 3D SDF scenes
+  v0.9/                    # v0.9.0 photorealistic PBR path-traced .bscene still recipes
 archive/
-  assets/v0.{1,2,4,5}/     # Archived GIF & PNG renders from earlier versions
+  assets/v0.{1,2,4,5,8}/   # Archived GIF & PNG renders from earlier versions
   assets/christmas/        # Archived v0.6.0 HD 720p MP4/GIF/PNG & ASCII-RGB showcases
-  scenes/v0.{1,2,4,5}/     # Archived .bscene scenes from v0.1.0, v0.2.0, v0.4.0, v0.5.0 & v0.6.0
+  scenes/v0.{1,2,4,5,7}/   # Archived .bscene scenes from v0.1.0..v0.8.0
 src/
   lib.rs                   # #![forbid(unsafe_code)], shared errors & modes
   main.rs                  # CLI (live, watch, bake, play, ingest, export, assets, mcp, inspect, inspect-bvid, bench)
-  color.rs                 # Linear Rgb, color ramps, SpriteImage, EPX/Scale2x, blitter, fbm_2d
-  post.rs                  # O(1) separable box blur (3-buffer layout), highlight bloom & haze
+  pathtrace.rs             # v0.9.0 QMC path tracer (GGX, Snell glass/water, NEE, sky/clouds, adaptive)
+  denoise.rs               # 3x3 normal-guarded firefly despeckle + 5-pass Edge-Avoiding A-Trous denoiser
+  color.rs                 # Linear Rgb, ramps, SpriteImage, EPX/Scale2x, fbm_2d & fbm_3d
+  post.rs                  # O(1) separable box blur, dual-radius HDR bloom, ACES filmic grading & haze
   layers.rs                # Composable 2D layers, presets, planar reflection & deterministic particles
   png.rs                   # Zero-dep lossless PNG writer & bounded RFC 1951 DEFLATE PNG decoder
   json.rs                  # Zero-dep RFC 8259 JSON parser/encoder (shared by AssetBank & MCP)
-  assets.rs                # Clean-room built-in stamps/palettes/templates + sandboxed manifest loader
+  assets.rs                # Built-in stamps/palettes, 5 seamless triplanar PBR packs & sandboxed manifest loader
   mcp.rs                   # Zero-dep JSON-RPC 2.0 stdio MCP server (`nullcast mcp`)
   math.rs                  # Vec3, Aabb, CameraBasis, integer hashes, loop phase
   dsl.rs                   # .bscene parser (1bit, color, layers, stamps, timelines, security checks)
@@ -256,9 +264,19 @@ bench.sh                   # Automated test, benchmark, RSS & determinism suite
 
 ---
 
-## Archive: Earlier Versions (`v0.6.0`, `v0.5.0`, `v0.4.0`, `v0.2.0` & `v0.1.0`)
+## Archive: Earlier Versions (`v0.8.0`, `v0.6.0`, `v0.5.0`, `v0.4.0`, `v0.2.0` & `v0.1.0`)
 
 Earlier versioned asset & scene sets live inside [`archive/scenes/`](archive/scenes/) and [`archive/assets/`](archive/assets/).
+
+<details>
+<summary><strong>Engine v0.8.0 — Global Asset Bank, Composable 2D Pixel Layers & Color 3D SDFs (3 scenes)</strong></summary>
+
+| `archive/scenes/v0.7/cyberpunk_alley_4s.bscene` | `archive/scenes/v0.7/cozy_village_6s.bscene` | `archive/scenes/v0.7/neon_3d_orbit_6s.bscene` |
+| :---: | :---: | :---: |
+| ![Cyberpunk Alley](archive/assets/v0.8/cyberpunk_alley.gif) | ![Cozy Village](archive/assets/v0.8/cozy_village.gif) | ![Neon 3D Orbit](archive/assets/v0.8/neon_3d_orbit.gif) |
+| **357.2 fps** (`160×90`, **5.3 MB RSS**) · [`320×180` GIF](archive/assets/v0.8/cyberpunk_alley.gif) · [`640×360` PNG](archive/assets/v0.8/cyberpunk_alley.png) | **278.9 fps** (`160×90`, `720p` PNG in `179 ms`) · [`320×180` GIF](archive/assets/v0.8/cozy_village.gif) · [`640×360` PNG](archive/assets/v0.8/cozy_village.png) | **80.0 fps** (`160×90`, color 3D SDF + glow) · [`320×180` GIF](archive/assets/v0.8/neon_3d_orbit.gif) · [`640×360` PNG](archive/assets/v0.8/neon_3d_orbit.png) |
+
+</details>
 
 <details>
 <summary><strong>Engine v0.6.0 — Holiday Aurora Christmas Tree Showcase (1 scene, 720p + ASCII-RGB)</strong></summary>
@@ -326,7 +344,7 @@ Earlier versioned asset & scene sets live inside [`archive/scenes/`](archive/sce
 
 `nullcast` is a clean-room implementation (`std`-only, zero external Rust crates), and credits the published graphics techniques, terminal standards, and visual studies on which these ideas build:
 
-- **Signed Distance Fields & Sphere Tracing:** Analytic primitive SDFs, smooth CSG polynomial blending, ambient occlusion heuristics, and soft penumbra shadow math build on published foundations by **Inigo Quilez** ([iquilezles.org](https://iquilezles.org/articles/)), alongside over-relaxed sphere tracing by **John C. Hart** (*Sphere Tracing*, 1996).
+- **Signed Distance Fields, Path Tracing & Denoising:** Analytic primitive SDFs and smooth CSG blending build on published foundations by **Inigo Quilez** ([iquilezles.org](https://iquilezles.org/articles/)), alongside over-relaxed sphere tracing by **John C. Hart** (1996), GGX microfacet BRDF by **Bruce Walter et al.** (*EGSR*, 2007), Fresnel reflectance by **Christophe Schlick** (1994), Halton QMC sampling (1960) with Cranley-Patterson scrambling, Welford variance estimation (1962), **Edge-Avoiding À-Trous Wavelet Denoising** by **Holger Dammertz et al.** (*HPG*, 2010), and ACES filmic tone mapping by **Krzysztof Narkowicz**.
 - **Ordered Blue-Noise & Bayer Halftoning:** `64×64` blue-noise rank permutation implements the **Void-and-Cluster** method by **Robert Ulichney** (*Proc. SPIE 1913*, 1993); optional `4×4` threshold matrices implement **Bryce E. Bayer** (1973).
 - **Procedural Noise & Atmospheric Creative Inspirations:** `2D fBm` value noise follows **Ken Perlin**'s octave synthesis tradition. The atmospheric truecolor ASCII renders (`lakeside_seasons`, `weather_waterfall`) and painterly ingest trail filter were inspired aesthetically by atmospheric terminal art & creative-coding studies including **lakeside.py**, **@GLYPH.REALMS**, and **@VINILS** (with zero copied source code or third-party media).
 - **Open Specifications & Showcase Utilities:** GIF89a / LZW (expired patents), PNG (uncompressed DEFLATE), Netpbm, ANSI/DEC Mode 2026, VT340 Sixel, Kitty Graphics Protocol (Kovid Goyal), Unicode Braille, RFC 8259 JSON / JSON-RPC 2.0 MCP, and NIST FIPS 180-4 SHA-256. External local packaging utilities (`FFmpeg`/`libx264`, `DejaVu Sans Mono` under Bitstream Vera License, `Pillow` under MIT-CMU) are used solely out-of-process to generate the archived showcase assets in `archive/assets/christmas/`. Optional Gemini prompts ([`prompts/GEMINI_PROMPT.md`](prompts/GEMINI_PROMPT.md), [`tools/gemini_prompt.py`](tools/gemini_prompt.py)) write `.bscene` text recipes only; no neural weights live inside `nullcast`.

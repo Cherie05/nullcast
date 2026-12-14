@@ -64,7 +64,7 @@ jobs:
           STAGE="nullcast-${TAG}-${{ matrix.target }}"
           mkdir -p "$STAGE" dist
           cp "target/${{ matrix.target }}/release/nullcast${{ matrix.ext }}" "$STAGE/"
-          cp README.md LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md "$STAGE/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md COMMANDS.md "$STAGE/"
           cp -r scenes assets_bank prompts "$STAGE/"
           mkdir -p "$STAGE/tools"
           cp tools/gemini_prompt.py tools/studio.html "$STAGE/tools/"

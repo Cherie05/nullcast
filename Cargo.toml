@@ -4,14 +4,14 @@ resolver = "2"
 
 [package]
 name = "nullcast"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Cherie05/nullcast"
 readme = "README.md"
-keywords = ["ascii", "sdf", "terminal", "raymarching", "procedural"]
+keywords = ["ascii", "pathtracing", "sdf", "terminal", "raymarching"]
 categories = ["command-line-utilities", "graphics", "rendering"]
-description = "Zero-dependency, CPU-only 1-bit SDF & 24-bit truecolor terminal rendering engine in pure Rust"
+description = "Zero-dependency, CPU-only photorealistic path tracer, 1-bit SDF raymarcher & 24-bit truecolor engine in pure Rust"
 
 [dependencies]
 

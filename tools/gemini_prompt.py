@@ -16,32 +16,30 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-SYSTEM_RULES = """You write ONLY valid `.bscene` text scripts for the `nullcast` v0.8.0 engine.
+SYSTEM_RULES = """You write ONLY valid `.bscene` text scripts for the `nullcast` v0.9.0 engine.
 Output ONLY the raw `.bscene` script wrapped in one ```bscene ... ``` block (no prose).
 
-Core rules:
-- Always include:
+Pipeline selection:
+- DEFAULT FOR PHOTOREALISTIC STILL IMAGES (`*.png`): use `pipeline pathtrace`:
+  pipeline pathtrace
+  render { width 1280 height 720 samples 24 max_bounces 4 max_steps 180 max_dist 140.0 aperture 0.015 focus_dist 8.0 exposure 1.20 adaptive_tol 0.015 denoise true }
+  atmosphere { bloom_threshold 1.25 bloom_strength 0.30 }
+  camera { pos x y z target x y z fov 48 }
+  light { dir x y z color r g b sky_top "#hex" sky_horizon "#hex" fog_color "#hex" fog_density 0.008 sun_size 0.036 cloud_coverage 0.35 cloud_density 0.72 god_rays 0.25 sky_exposure 1.15 }
+  Shapes: sphere, box (round), capsule (a/b/radius), cylinder, cone, torus (major/minor), round_cone (r1/r2/height), plane (y), terrain (y/height/freq/octaves/snow_height/seed/bump_amp/bump_scale), water_plane (y/wave_amp/wave_freq/seed/absorption/ior/transmission/roughness).
+  Materials: built-in `material "marble_veined"|"wood_oak"|"cobble_wet"|"concrete_rough"|"brick_aged"`, or explicit `color`, `metallic`, `roughness`, `ior`, `transmission`, `clearcoat`, `absorption`, `wetness`, `bump_amp`, `bump_scale`, `emissive r g b`, `pattern solid|checker|fbm|grid|rings|marble|wood|rock|brick|sand|water`, `rot`, `repeat`, `op union|smooth_union k|subtract|smooth_subtract k`.
+
+- FOR PIXEL-ART STAMPS, LAYERED 2D SCENES, OR LOOPING GIFS (`*.gif`): use `pipeline color`:
   pipeline color
   scene_preset custom
   render { width 160 height 90 fps 30 duration 6.0 loop true }
   atmosphere { bloom_threshold 0.60 bloom_strength 0.95 haze_strength 0.14 }
-- Quote all hex colors like `"#0b192c"`. Colors > 1.0 HDR float `r g b` trigger soft bloom.
-- Normalized coordinates `(x, y)` run from `0.0` (left/top) to `1.0` (right/bottom).
-- `stamp <name> { tag <solid|foliage|wood|grass|water|foam|snow|firefly|stone|sky> map "." transparent map "a" "#hex" row "..a.." }`
-- Ordered `layer` blocks:
-  - `layer sky { top "#hex" mid "#hex" horizon "#hex" stars 0.6 aurora 0.4 aurora_color "#hex" sun x y sun_size 0.06 sun_color "#hex" moon x y moon_size 0.045 moon_crescent 0.35 }`
-  - `layer ridge { y 0.58 amp 0.15 freq 2.8 detail 0.35 scroll 0.0 color "#hex" ridge_color "#hex" fog 0.2 seed 505 }`
-  - `layer ground { y 0.64 color "#hex" rim_color "#hex" grass 0.5 grass_color "#hex" wind 0.5 snow 0.0 }`
-  - `layer pattern { kind checker|brick|wood|water|clouds|nebula|circuit|waves|plasma x 0 y 0 w 1 h 1 scale 6 speed 1 color_a "#hex" color_b "#hex" blend normal|add|multiply|screen opacity 0.25 glow 0.3 }`
-  - `layer shape2d { kind disc|rect|ring|glow_disc x 0.5 y 0.5 rx 0.08 ry 0.08 color "#hex" glow 0.6 softness 0.25 thickness 0.18 blend normal|add|screen opacity 1.0 bob_amp 0.0 bob_freq 1.0 }`
-  - `layer sprite { asset <id_or_stamp> x 0.5 y 0.64 scale 1.3 anchor bottom_center|center|top_left flip_x false tint "#ffffff" opacity 1.0 glow 0.3 epx true bob_amp 0.0 bob_freq 1.0 sway_amp 0.0 sway_freq 1.0 }`
-  - `layer water_mirror { y 0.65 tint "#hex" darken 0.72 ripple_amp 0.012 ripple_freq 26.0 speed 2.0 glint 0.7 sun_x 0.8 }`
-  - `layer particles { kind snow|rain|fireflies|leaves|sparks count 80 size 1.0 speed 1.0 wind 0.3 color "#hex" glow 0.7 y_min 0.0 y_max 0.95 }`
-  - `layer sdf3d { bg_transparent true opacity 1.0 }`
-- Optional 3D SDF shapes (`sphere`, `box`, `capsule`, `cylinder`, `cone`, `plane`, `camera`, `light`):
-  - `camera { path static|walk|orbit|tunnel pos x y z target x y z fov 54 radius 4.8 bob 0.08 }`
-  - `light { dir x y z color r g b fog_density 0.025 ambient 0.22 sky_top "#hex" sky_horizon "#hex" fog_color "#hex" }`
-  - Primitive attrs: `pos x y z`, `rot x y z`, `size w h d` (box), `radius r`, `height h`, `round r`, `y y0` (plane), `op union|smooth_union k|subtract`, `color "#hex"`, `emissive r g b`, `roughness 0.05..1.0`, `pattern solid|checker|fbm|grid|rings`.
+  `stamp <name> { tag <solid|foliage|wood|grass|water|foam|snow|firefly|stone|sky> map "." transparent map "a" "#hex" row "..a.." }`
+  Ordered `layer` blocks (`x`/`y` in `0.0..=1.0`): `sky`, `ridge`, `ground`, `pattern`, `shape2d`, `sprite`, `water_mirror`, `particles`, `sdf3d`.
+
+Validation notes:
+- Quote all `#hex` strings like `"#0b192c"` (unquoted `#` starts a comment).
+- Keep the camera clearly outside solid primitives in `pipeline pathtrace`.
 """
 
 
@@ -65,11 +63,17 @@ def query_asset_catalog(bin_path: str, asset_dir: str | None) -> str:
         return f"(Could not query `{bin_path} assets list`: {exc})"
 
 
-def build_full_prompt(user_prompt: str, catalog: str) -> str:
+def build_full_prompt(user_prompt: str, catalog: str, want_gif: bool = False) -> str:
+    target_hint = (
+        "Target output is an animated looping `.gif` -> prefer `pipeline color` with AssetBank sprites/layers."
+        if want_gif
+        else "Target output is a high-detail HD `.png` still -> prefer `pipeline pathtrace` with realistic PBR materials, sky/clouds, and lighting unless stylized 2D pixel art is requested."
+    )
     return (
         f"{SYSTEM_RULES}\n"
-        f"Available Global AssetBank Sprites:\n{catalog}\n\n"
-        f"Create a clean, visually vivid, seamlessly looping `.bscene` for:\n{user_prompt.strip()}\n"
+        f"{target_hint}\n\n"
+        f"Available Global AssetBank Sprites (for pipeline color) & PBR Materials (`marble_veined`, `wood_oak`, `cobble_wet`, `concrete_rough`, `brick_aged` for pipeline pathtrace):\n{catalog}\n\n"
+        f"Create a clean, visually vivid `.bscene` for:\n{user_prompt.strip()}\n"
     )
 
 
@@ -115,8 +119,10 @@ def main() -> int:
     ap.add_argument("-o", "--out", default="gemini_render.png", help="Output .png or .gif path")
     ap.add_argument("--scene-out", default="", help="Optional path to save the generated .bscene")
     ap.add_argument("--model", default="gemini-2.5-flash", help="Gemini model id")
-    ap.add_argument("--width", type=int, default=640, help="Output render width")
-    ap.add_argument("--height", type=int, default=360, help="Output render height")
+    ap.add_argument("--width", type=int, default=1280, help="Output render width")
+    ap.add_argument("--height", type=int, default=720, help="Output render height")
+    ap.add_argument("--samples", type=int, default=None, help="Path-trace spp override (for pipeline pathtrace)")
+    ap.add_argument("--exposure", type=float, default=None, help="Exposure multiplier override (for pipeline pathtrace)")
     ap.add_argument("--time", type=float, default=1.0, help="Still PNG render time in seconds")
     ap.add_argument("--scale", type=int, default=1, help="Export integer scale 1|2|3")
     ap.add_argument("--asset-dir", default="assets_bank", help="Asset directory for nullcast")
@@ -131,7 +137,9 @@ def main() -> int:
     bin_path = find_nullcast_bin(args.bin)
     asset_dir = args.asset_dir if Path(args.asset_dir).is_dir() else None
     catalog = query_asset_catalog(bin_path, asset_dir)
-    full_prompt = build_full_prompt(args.prompt, catalog)
+    full_prompt = build_full_prompt(
+        args.prompt, catalog, want_gif=args.out.lower().endswith(".gif")
+    )
 
     if args.show_prompt:
         print(full_prompt)
@@ -165,6 +173,10 @@ def main() -> int:
         "--scale",
         str(args.scale),
     ]
+    if args.samples is not None:
+        cmd.extend(["--samples", str(args.samples)])
+    if args.exposure is not None:
+        cmd.extend(["--exposure", str(args.exposure)])
     if args.out.lower().endswith(".gif"):
         cmd.append("--loop")
     else:

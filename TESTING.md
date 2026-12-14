@@ -43,6 +43,8 @@ All builds and test runs follow the low-RAM workstation guardrails:
 10. **Lossless PNG, Color 3D SDF, Asset Bank & MCP E2E (`src/png.rs`, `src/json.rs`, `src/assets.rs`, `src/mcp.rs`, `src/render.rs`):**
    - Verifies lossless PNG encode/decode (`BTYPE=00`, `01`, `10`), filter unfiltering, CRC-32/Adler-32 checks, and corrupt header rejection.
    - Verifies full-color 3D SDF raymarching (`emissive`, `roughness`, `pattern grid/fbm/checker/rings`), `AssetBank` manifest loading + traversal rejection, and full JSON-RPC 2.0 `nullcast mcp` E2E flow (`initialize` → `search_assets` → `render_preview` → sandboxed `export_scene` → blocked traversal).
+11. **Photorealistic Still Path Tracer, À-Trous Denoiser & Triplanar PBR Packs (`src/pathtrace.rs`, `src/denoise.rs`, `src/post.rs`, `src/sdf.rs`, `src/assets.rs`):**
+   - Verifies `pipeline pathtrace` DSL parsing up to `2_500_000` still pixels (`1920×1080`), new shape SDFs (`Torus`, `Ellipsoid`, `RoundCone`, `Terrain`, `WaterPlane`), NaN-safe path tracing + dielectric Snell refraction + underwater `skip_water`, normal-guarded firefly despeckle + 5-pass Edge-Avoiding À-Trous denoising, built-in seamless triplanar PBR material packs, and `-t 1 == -t 4` SHA-256 determinism.
 
 ---
 
@@ -52,9 +54,13 @@ Baking or benchmarking any scene with `-t 1` and `-t 4` MUST emit identical SHA-
 
 ```bash
 ./target/release/nullcast assets verify assets_bank
-./target/release/nullcast bench scenes/v0.7/cyberpunk_alley_4s.bscene
-./target/release/nullcast bench scenes/v0.7/cozy_village_6s.bscene
-./target/release/nullcast bench scenes/v0.7/neon_3d_orbit_6s.bscene
+./target/release/nullcast bench scenes/v0.9/sunset_fjord_still.bscene --width 160 --height 90 --samples 8
+./target/release/nullcast bench scenes/v0.9/rainy_neon_alley_still.bscene --width 160 --height 90 --samples 8
+./target/release/nullcast bench scenes/v0.9/studio_glass_and_brass_still.bscene --width 160 --height 90 --samples 8
+./target/release/nullcast bench scenes/v0.9/sunlit_atrium_still.bscene --width 160 --height 90 --samples 8
+./target/release/nullcast bench archive/scenes/v0.7/cyberpunk_alley_4s.bscene
+./target/release/nullcast bench archive/scenes/v0.7/cozy_village_6s.bscene
+./target/release/nullcast bench archive/scenes/v0.7/neon_3d_orbit_6s.bscene
 ./target/release/nullcast bench archive/scenes/v0.5/lakeside_seasons_24s.bscene
 ./target/release/nullcast bench archive/scenes/v0.5/weather_waterfall_20s.bscene
 ./target/release/nullcast bench archive/scenes/v0.5/christmas_tree_12s.bscene
@@ -73,7 +79,7 @@ Each run asserts `sha256(-t 1) == sha256(-t 4)` directly using the built-in FIPS
 
 ## Tier 3 — Streaming Memory & Codec Metrics
 
-* **Streaming Memory Ceiling (< 32 MB RSS):** `bake` and `play` keep only a 2-frame packed bitplane pair (`prev`, `curr: Vec<u64>`) and reusable tile/codec buffers. Verify via `/usr/bin/time -v`:
+* **Streaming Memory Ceiling (< 32 MB 1-bit / < 96 MB 720p Path Trace / < 160 MB 1080p Path Trace):** `bake` and `play` keep only a 2-frame packed bitplane pair (`prev`, `curr: Vec<u64>`), and `pathtrace` reuses pre-allocated HDR, G-buffer, and À-Trous post buffers (`~56.5 MB` measured at `1280×720`, `~121.2 MB` measured at `1920×1080`). Verify via `/usr/bin/time -v`:
   ```bash
   /usr/bin/time -v ./target/release/nullcast bake archive/scenes/v0.1/forest_walk_30s.bscene -o /tmp/forest.bvid
   ```

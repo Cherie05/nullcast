@@ -11,6 +11,7 @@ use crate::dsl::{parse_scene, LayerSpec, PipelineKind, SceneSpec};
 use crate::gif::{GifColorWriter, GifWriter};
 use crate::json::{parse_json, JsonValue, MAX_JSON_BYTES};
 use crate::layers::{render_color_frame_with, ColorRenderScratch};
+use crate::pathtrace::{render_pathtrace_still, PathtraceScratch};
 use crate::png::{encode_color_frame_png_bytes, write_color_frame_png};
 use crate::present::{encode_base64, Presenter};
 use crate::render::{render_temporal_frame, TemporalState};
@@ -304,10 +305,12 @@ fn tool_search_assets(args: Option<&JsonValue>, assets: &AssetBank) -> Result<Js
         .clamp(1, 200) as usize;
     let hits = assets.search_sprites(query, tag, limit);
 
+    let mats = assets.search_materials(query, tag, limit);
     let mut summary = format!(
-        "Found {} matching sprites (bank totals: {} sprites, {} palettes, {} templates):\n",
+        "Found {} matching sprites (bank totals: {} sprites, {} PBR materials, {} palettes, {} templates):\n",
         hits.len(),
         assets.sprites.len(),
+        assets.materials.len(),
         assets.palettes.len(),
         assets.templates.len()
     );
@@ -327,6 +330,20 @@ fn tool_search_assets(args: Option<&JsonValue>, assets: &AssetBank) -> Result<Js
             if s.source == "builtin" { "builtin" } else { "external" },
             s.description
         ));
+    }
+    if !mats.is_empty() {
+        summary.push_str("\nMatching Triplanar PBR Materials (`material \"<id>\"`):\n");
+        for m in mats {
+            summary.push_str(&format!(
+                "- {} ({}x{}, uv_scale={:.2}, tags=[{}]): {}\n",
+                m.id,
+                m.albedo.width,
+                m.albedo.height,
+                m.uv_scale,
+                m.tags.join(","),
+                m.description
+            ));
+        }
     }
     Ok(tool_text(summary))
 }
@@ -377,11 +394,13 @@ fn build_syntax_guide(topic: &str) -> String {
         s.push_str("```bscene\nstamp mini_lamp {\n  tag firefly\n  map \".\" transparent\n  map \"m\" \"#334155\"\n  map \"g\" \"#fde047\"\n  row \".g.\"\n  row \".m.\"\n  row \"mmm\"\n}\nlayer sprite { asset mini_lamp x 0.3 y 0.65 scale 1.5 anchor bottom_center glow 0.9 }\n```\n\n");
     }
 
-    if matches!(topic, "all" | "3d") {
-        s.push_str("Full-Color 3D SDF Scene (`sphere`, `box`, `capsule`, `cylinder`, `cone`, `plane` + `camera` + `light`):\n");
-        s.push_str("- `camera { path static|walk|orbit|tunnel pos 0 2 5 target 0 1 0 fov 55 radius 4.5 }`\n");
-        s.push_str("- `light { dir 0.45 0.8 -0.35 color 1.25 1.15 1.02 sky_top \"#05091a\" sky_horizon \"#1d3158\" fog_color \"#0e1730\" fog_density 0.03 }`\n");
-        s.push_str("- Primitives support: `pos`, `rot`, `size` (box) / `radius`+`height`, `round`, `op union|smooth_union K|subtract`, `repeat`, `color \"#hex\"`, `emissive r g b`, `roughness 0.02..1.0`, `pattern solid|checker|fbm|grid|rings`.\n");
+    if matches!(topic, "all" | "3d" | "pathtrace") {
+        s.push_str("Full-Color 3D SDF & Photorealistic Still Path Tracer (`pipeline pathtrace` or `pipeline color`):\n");
+        s.push_str("- Still optics (`pipeline pathtrace`): `render { width 1280 height 720 samples 32 max_bounces 4 aperture 0.025 focus_dist 5.0 exposure 1.1 denoise true }`.\n");
+        s.push_str("- `camera { path static|walk|orbit|tunnel pos 0 2 5 target 0 1 0 fov 52 }`\n");
+        s.push_str("- `light { dir 0.45 0.65 -0.60 color 1.25 1.15 1.02 sky_top \"#0b1d42\" sky_horizon \"#df9152\" sun_size 0.035 cloud_coverage 0.38 cloud_density 0.75 god_rays 0.5 }`\n");
+        s.push_str("- Shapes: `sphere`, `box`, `capsule`, `cylinder`, `cone`, `plane`, `torus`, `ellipsoid`, `round_cone`, `terrain`, `water_plane`.\n");
+        s.push_str("- PBR Material props: `color \"#hex\"`, `emissive r g b`, `roughness 0.02..1.0`, `metallic 0..1`, `transmission 0..1`, `ior 1.33..1.55`, `clearcoat 0..1`, `absorption \"#hex\"`, `bump_amp 0..2`, `bump_scale 0.1..200`, `wetness 0..1`, `material \"concrete_rough|wood_oak|cobble_wet|marble_veined|brick_aged\"`, `pattern solid|checker|fbm|grid|rings|marble|wood|rock|brick|sand|water`.\n");
     }
 
     s
@@ -430,7 +449,11 @@ fn render_single_scene_frame_color(
     workers: usize,
     scratch: &mut ColorRenderScratch,
 ) {
-    if spec.render.pipeline == PipelineKind::Color {
+    if spec.render.pipeline == PipelineKind::Pathtrace {
+        let mut pt = PathtraceScratch::new(spec.render.width, spec.render.height);
+        render_pathtrace_still(spec, Some(assets), target_frame, workers, &mut pt);
+        scratch.frame = pt.frame;
+    } else if spec.render.pipeline.is_rgb_pipeline() {
         render_color_frame_with(spec, target_frame, workers, scratch, &|id| {
             assets.get_sprite(id)
         });
@@ -645,7 +668,7 @@ fn tool_export_scene(
         "gif" => {
             let fc = spec.frame_count();
             let looping = args.and_then(|a| a.get_bool("loop_anim")).unwrap_or(true);
-            if spec.render.pipeline == PipelineKind::Color {
+            if spec.render.pipeline.is_rgb_pipeline() {
                 let mut gif = GifColorWriter::create(
                     &dest,
                     spec.render.width,
@@ -695,7 +718,7 @@ fn tool_export_scene(
             let mut file = BufWriter::new(File::create(&dest)?);
             let mut hasher = Sha256::new();
             let is_ansi = format == "ansi";
-            if spec.render.pipeline == PipelineKind::Color {
+            if spec.render.pipeline.is_rgb_pipeline() {
                 let mut presenter = is_ansi.then(|| {
                     Presenter::new_with_sync(
                         spec.render.width,

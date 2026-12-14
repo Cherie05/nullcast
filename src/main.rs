@@ -24,6 +24,7 @@ use nullcast::ingest::{
     ingest_to_live_color, IngestConfig, IngestFilter,
 };
 use nullcast::layers::{render_color_frame_with, ColorRenderScratch};
+use nullcast::pathtrace::{render_pathtrace_still, render_pathtrace_with, PathtraceScratch};
 use nullcast::png::{write_color_frame_png, write_onebit_png};
 use nullcast::present::{
     detect_sync_support, restore_stty_if_saved, spawn_input_listener, FramePacer, InputEvent,
@@ -95,6 +96,7 @@ enum Command {
     Bench {
         scene: PathBuf,
         asset_dir: Option<PathBuf>,
+        overrides: CliOverrides,
     },
     Assets {
         action: String,
@@ -121,13 +123,13 @@ USAGE:
     nullcast bake <scene.bscene> -o <out.bvid|-> [--codec v2|v1] [--reproject on|off] [--threads|-t N] [--width W] [--height H] [--fps N]
     nullcast play <in.bvid|-> [--mode bin|braille|half|sixel|kitty|ascii-rgb] [--sync auto|on|off] [--loop]
     nullcast ingest <frames_dir|-> [-o <out.bvid|out.gif|-> | --mode ascii-rgb|half|kitty] [--filter none|painterly] [--fps N] [--width W --height H] [--frames N] [--scale 1|2|3] [--sync auto|on|off] [--dither blue|bayer] [--codec v2|v1] [--hysteresis F] [--contrast F] [--raw-gray] [--loop]
-    nullcast export <in.bvid|scene.bscene> -o <out.gif|out.png|out.ppm|out.ansi|-> [--scale 1|2|3] [--loop] [--frame N | --time T] [--width W --height H] [--threads|-t N] [--asset-dir <dir>]
+    nullcast export <in.bvid|scene.bscene> -o <out.gif|out.png|out.ppm|out.ansi|-> [--scale 1|2|3] [--loop] [--frame N | --time T] [--width W --height H] [--samples N] [--exposure F] [--threads|-t N] [--asset-dir <dir>]
     nullcast assets list [--tag <tag>] [--query <q>] [--asset-dir <dir>]
     nullcast assets verify [<dir>]
     nullcast mcp [--asset-dir <dir>] [--out-dir <dir>]
     nullcast inspect <scene.bscene> --frame F --out-dir <dir>
     nullcast inspect-bvid <in.bvid|->
-    nullcast bench <scene.bscene> [--asset-dir <dir>]
+    nullcast bench <scene.bscene> [--asset-dir <dir>] [--samples N] [--exposure F] [--width W --height H]
 "
     );
 }
@@ -475,6 +477,12 @@ where
                     "--width" => overrides.width = Some(parse_u32_arg("--width", args.next())?),
                     "--height" => overrides.height = Some(parse_u32_arg("--height", args.next())?),
                     "--fps" => overrides.fps = Some(parse_u32_arg("--fps", args.next())?),
+                    "--samples" => {
+                        overrides.samples = Some(parse_u32_arg("--samples", args.next())?)
+                    }
+                    "--exposure" => {
+                        overrides.exposure = Some(parse_f32_arg("--exposure", args.next())?)
+                    }
                     "--asset-dir" => {
                         asset_dir =
                             Some(PathBuf::from(parse_string_arg("--asset-dir", args.next())?));
@@ -559,12 +567,21 @@ where
         "bench" => {
             let mut scene: Option<PathBuf> = None;
             let mut asset_dir: Option<PathBuf> = None;
+            let mut overrides = CliOverrides::default();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--asset-dir" => {
                         asset_dir =
                             Some(PathBuf::from(parse_string_arg("--asset-dir", args.next())?));
                     }
+                    "--samples" => {
+                        overrides.samples = Some(parse_u32_arg("--samples", args.next())?)
+                    }
+                    "--exposure" => {
+                        overrides.exposure = Some(parse_f32_arg("--exposure", args.next())?)
+                    }
+                    "--width" => overrides.width = Some(parse_u32_arg("--width", args.next())?),
+                    "--height" => overrides.height = Some(parse_u32_arg("--height", args.next())?),
                     _ if arg.starts_with('-') => {
                         return Err(Error::Cli(format!("unknown flag '{arg}' for bench")));
                     }
@@ -577,7 +594,11 @@ where
                 }
             }
             let scene = scene.ok_or_else(|| Error::Cli("bench requires <scene.bscene>".into()))?;
-            Ok(Command::Bench { scene, asset_dir })
+            Ok(Command::Bench {
+                scene,
+                asset_dir,
+                overrides,
+            })
         }
         "assets" => {
             let action = args
@@ -783,14 +804,14 @@ fn run_live_or_watch(
     let mut reloader = HotReloader::new(scene_path, overrides.clone())?;
     let mut spec = reloader.active_spec.clone();
     let threads = resolve_thread_count(overrides.threads);
-    let mut is_color = spec.render.pipeline == PipelineKind::Color;
+    let mut is_color = spec.render.pipeline.is_rgb_pipeline();
     let initial_mode = explicit_mode.unwrap_or(if is_color {
         PresentMode::AsciiRgb
     } else {
         PresentMode::Bin
     });
 
-    let mut accel = if !is_color {
+    let mut accel = if !is_color || spec.render.pipeline == PipelineKind::Pathtrace {
         Some(SceneAccel::compile(&spec))
     } else {
         None
@@ -807,6 +828,11 @@ fn run_live_or_watch(
             spec.render.width,
             spec.render.height,
         ))
+    } else {
+        None
+    };
+    let mut pt_scratch = if spec.render.pipeline == PipelineKind::Pathtrace {
+        Some(PathtraceScratch::new(spec.render.width, spec.render.height))
     } else {
         None
     };
@@ -872,7 +898,12 @@ fn run_live_or_watch(
                 }
                 InputEvent::Snapshot => {
                     if have_frame {
-                        let msg = if is_color {
+                        let msg = if spec.render.pipeline == PipelineKind::Pathtrace {
+                            save_color_snapshot(
+                                frame,
+                                &pt_scratch.as_ref().expect("pathtrace scratch").frame,
+                            )?
+                        } else if is_color {
                             save_color_snapshot(
                                 frame,
                                 &color_scratch.as_ref().expect("color scratch").frame,
@@ -901,8 +932,8 @@ fn run_live_or_watch(
 
         if hot_reload && reloader.poll_if_due() {
             spec = reloader.active_spec.clone();
-            is_color = spec.render.pipeline == PipelineKind::Color;
-            accel = if !is_color {
+            is_color = spec.render.pipeline.is_rgb_pipeline();
+            accel = if !is_color || spec.render.pipeline == PipelineKind::Pathtrace {
                 Some(SceneAccel::compile(&spec))
             } else {
                 None
@@ -913,7 +944,12 @@ fn run_live_or_watch(
                 presenter.resize(spec.render.width, spec.render.height);
                 have_frame = false;
             }
-            if is_color {
+            if spec.render.pipeline == PipelineKind::Pathtrace {
+                let ps = pt_scratch.get_or_insert_with(|| {
+                    PathtraceScratch::new(spec.render.width, spec.render.height)
+                });
+                ps.resize(spec.render.width, spec.render.height);
+            } else if is_color {
                 let cs = color_scratch.get_or_insert_with(|| {
                     ColorRenderScratch::new(spec.render.width, spec.render.height)
                 });
@@ -939,7 +975,13 @@ fn run_live_or_watch(
 
         if !paused || need_render || need_present {
             if !paused || need_render || !have_frame {
-                if is_color {
+                if spec.render.pipeline == PipelineKind::Pathtrace {
+                    let a = accel.as_ref().expect("pathtrace accel");
+                    let ps = pt_scratch.as_mut().expect("pathtrace scratch");
+                    let mut live_spec = spec.clone();
+                    live_spec.render.samples = live_spec.render.samples.min(4);
+                    render_pathtrace_with(&live_spec, a, Some(&assets), frame, threads, ps);
+                } else if is_color {
                     let cs = color_scratch.as_mut().expect("color scratch");
                     render_color_frame_with(&spec, frame, threads, cs, &|id| assets.get_sprite(id));
                 } else {
@@ -970,7 +1012,10 @@ fn run_live_or_watch(
                 None
             };
 
-            if is_color {
+            if spec.render.pipeline == PipelineKind::Pathtrace {
+                let ps = pt_scratch.as_ref().expect("pathtrace scratch");
+                presenter.present_color_with_hud(&ps.frame, hud_str.as_deref())?;
+            } else if is_color {
                 let cs = color_scratch.as_ref().expect("color scratch");
                 presenter.present_color_with_hud(&cs.frame, hud_str.as_deref())?;
             } else {
@@ -1380,7 +1425,13 @@ fn run(cmd: Command) -> Result<()> {
                     } else {
                         0
                     };
-                    let (ow, oh) = if spec.render.pipeline == PipelineKind::Color {
+                    let (ow, oh) = if spec.render.pipeline == PipelineKind::Pathtrace {
+                        let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
+                        let mut scratch =
+                            PathtraceScratch::new(spec.render.width, spec.render.height);
+                        render_pathtrace_still(&spec, Some(&assets), target, workers, &mut scratch);
+                        write_color_frame_png(&scratch.frame, &out, scale)?
+                    } else if spec.render.pipeline.is_rgb_pipeline() {
                         let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
                         let mut scratch =
                             ColorRenderScratch::new(spec.render.width, spec.render.height);
@@ -1467,7 +1518,31 @@ fn run(cmd: Command) -> Result<()> {
                     let w = spec.render.width;
                     let h = spec.render.height;
 
-                    if spec.render.pipeline == PipelineKind::Color {
+                    if spec.render.pipeline == PipelineKind::Pathtrace {
+                        let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
+                        let mut scratch = PathtraceScratch::new(w, h);
+                        let mut presenter = is_ansi.then(|| {
+                            Presenter::new_with_sync(w, h, PresentMode::AsciiRgb, true)
+                        });
+                        rgb_buf.resize((w as usize) * (h as usize) * 3, 0);
+                        render_pathtrace_still(&spec, Some(&assets), 0, workers, &mut scratch);
+                        if let Some(p) = presenter.as_mut() {
+                            writer.write_all(p.encode_color_frame(&scratch.frame))?;
+                        } else {
+                            for (i, &px) in scratch.frame.rgb.iter().enumerate() {
+                                let srgb = nullcast::color::Rgb::from_arr(px).to_srgb_u8();
+                                rgb_buf[i * 3..i * 3 + 3].copy_from_slice(&srgb);
+                            }
+                            write_scaled_ppm_rgb(
+                                &mut writer,
+                                w,
+                                h,
+                                scale,
+                                &rgb_buf,
+                                &mut scaled_row_buf,
+                            )?;
+                        }
+                    } else if spec.render.pipeline.is_rgb_pipeline() {
                         let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
                         let mut scratch = ColorRenderScratch::new(w, h);
                         let mut presenter = is_ansi.then(|| {
@@ -1575,7 +1650,7 @@ fn run(cmd: Command) -> Result<()> {
                 let fc = spec.frame_count();
                 let looping = loop_flag || spec.render.looping;
 
-                if spec.render.pipeline == PipelineKind::Color {
+                if spec.render.pipeline.is_rgb_pipeline() {
                     let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
                     let mut scratch =
                         ColorRenderScratch::new(spec.render.width, spec.render.height);
@@ -1793,13 +1868,50 @@ fn run(cmd: Command) -> Result<()> {
             }
             Ok(())
         }
-        Command::Bench { scene, asset_dir } => {
-            let spec = load_scene_file(&scene)?;
+        Command::Bench {
+            scene,
+            asset_dir,
+            overrides,
+        } => {
+            let mut spec = load_scene_file(&scene)?;
+            spec.apply_overrides(&overrides)?;
             let threads = resolve_thread_count(None);
             let frame_count = spec.frame_count();
             let sample_frames = frame_count.min(60);
 
-            if spec.render.pipeline == PipelineKind::Color {
+            if spec.render.pipeline == PipelineKind::Pathtrace {
+                let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
+                let accel = SceneAccel::compile(&spec);
+                let mut scratch = PathtraceScratch::new(spec.render.width, spec.render.height);
+                let t1_start = Instant::now();
+                render_pathtrace_with(&spec, &accel, Some(&assets), 0, 1, &mut scratch);
+                let t1_ms = t1_start.elapsed().as_secs_f64() * 1000.0;
+                let sha1 = scratch.frame.sha256_srgb_hex();
+
+                let t4_start = Instant::now();
+                render_pathtrace_with(&spec, &accel, Some(&assets), 0, 4, &mut scratch);
+                let t4_ms = t4_start.elapsed().as_secs_f64() * 1000.0;
+                let sha4 = scratch.frame.sha256_srgb_hex();
+
+                if sha1 != sha4 {
+                    return Err(Error::Validation(format!(
+                        "pathtrace determinism check failed: -t 1 ({sha1}) != -t 4 ({sha4})"
+                    )));
+                }
+
+                println!("scene:       {}", scene.display());
+                println!(
+                    "pipeline:    pathtrace (samples={}, bounces={})",
+                    spec.render.samples, spec.render.max_bounces
+                );
+                println!("geometry:    {}x{} (still PNG)", spec.render.width, spec.render.height);
+                println!("render_t1:   {t1_ms:.2} ms");
+                println!("render_t4:   {t4_ms:.2} ms");
+                println!("sha256_det:  MATCH ({sha4})");
+                return Ok(());
+            }
+
+            if spec.render.pipeline.is_rgb_pipeline() {
                 let assets = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
                 let mut scratch = ColorRenderScratch::new(spec.render.width, spec.render.height);
                 let mut presenter =
@@ -1969,10 +2081,13 @@ fn run(cmd: Command) -> Result<()> {
                 "list" => {
                     let bank = AssetBank::load_with_default_dirs(asset_dir.as_deref())?;
                     let hits = bank.search_sprites(query.as_deref(), tag.as_deref(), 200);
+                    let mats = bank.search_materials(query.as_deref(), tag.as_deref(), 200);
                     println!(
-                        "sprites ({} shown / {} total), palettes ({}), templates ({}):",
+                        "sprites ({} shown / {} total), materials ({} shown / {} total), palettes ({}), templates ({}):",
                         hits.len(),
                         bank.sprites.len(),
+                        mats.len(),
+                        bank.materials.len(),
                         bank.palettes.len(),
                         bank.templates.len()
                     );
@@ -1986,6 +2101,19 @@ fn run(cmd: Command) -> Result<()> {
                             s.tags.join(","),
                             s.description
                         );
+                    }
+                    if !mats.is_empty() {
+                        println!("pbr materials (triplanar `material \"<id>\"`):");
+                        for m in mats {
+                            println!(
+                                "  {:<18} {:>3}x{:<3} [pbr   ] tags={} — {}",
+                                m.id,
+                                m.albedo.width,
+                                m.albedo.height,
+                                m.tags.join(","),
+                                m.description
+                            );
+                        }
                     }
                     Ok(())
                 }

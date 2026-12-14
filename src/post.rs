@@ -25,11 +25,11 @@ impl Default for PostParams {
 }
 
 /// Pre-allocated scratch buffers for O(1)-memory separable bloom & haze passes.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PostBuffers {
-    tmp: Vec<[f32; 3]>,
-    tight: Vec<[f32; 3]>,
-    wide: Vec<[f32; 3]>,
+    pub(crate) tmp: Vec<[f32; 3]>,
+    pub(crate) tight: Vec<[f32; 3]>,
+    pub(crate) wide: Vec<[f32; 3]>,
 }
 
 impl PostBuffers {
@@ -148,6 +148,132 @@ fn sanitize_nonneg(v: f32) -> f32 {
     }
 }
 
+/// Apply HDR dual-radius bloom additively onto `frame` without display clamping.
+pub fn add_dual_radius_bloom_hdr(
+    frame: &mut ColorFrame,
+    scratch: &mut PostBuffers,
+    threshold: f32,
+    strength: f32,
+    tight_radius: usize,
+    wide_radius: usize,
+) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let pixels = w * h;
+    if pixels == 0 || frame.rgb.len() < pixels || strength <= 1e-5 {
+        return;
+    }
+
+    scratch.ensure_size(pixels);
+    let thresh = if threshold.is_finite() {
+        threshold.clamp(0.0, 6.0)
+    } else {
+        0.70
+    };
+
+    for (dst, &src) in scratch.tight[..pixels]
+        .iter_mut()
+        .zip(frame.rgb[..pixels].iter())
+    {
+        *dst = [
+            (sanitize_nonneg(src[0]) - thresh).max(0.0),
+            (sanitize_nonneg(src[1]) - thresh).max(0.0),
+            (sanitize_nonneg(src[2]) - thresh).max(0.0),
+        ];
+    }
+
+    box_blur_separable(
+        &scratch.tight[..pixels],
+        w,
+        h,
+        tight_radius,
+        &mut scratch.tmp[..pixels],
+        &mut scratch.wide[..pixels],
+    );
+    box_blur_separable(
+        &scratch.wide[..pixels],
+        w,
+        h,
+        tight_radius,
+        &mut scratch.tmp[..pixels],
+        &mut scratch.tight[..pixels],
+    );
+    box_blur_separable(
+        &scratch.tight[..pixels],
+        w,
+        h,
+        wide_radius,
+        &mut scratch.tmp[..pixels],
+        &mut scratch.wide[..pixels],
+    );
+
+    let w_tight = strength * 0.65;
+    let w_wide = strength * 0.45;
+    for i in 0..pixels {
+        frame.rgb[i][0] = sanitize_nonneg(frame.rgb[i][0])
+            + scratch.tight[i][0] * w_tight
+            + scratch.wide[i][0] * w_wide;
+        frame.rgb[i][1] = sanitize_nonneg(frame.rgb[i][1])
+            + scratch.tight[i][1] * w_tight
+            + scratch.wide[i][1] * w_wide;
+        frame.rgb[i][2] = sanitize_nonneg(frame.rgb[i][2])
+            + scratch.tight[i][2] * w_tight
+            + scratch.wide[i][2] * w_wide;
+    }
+}
+
+/// Narkowicz ACES filmic tone curve + optional subtle lens vignette & deterministic sensor micro-grain.
+pub fn tonemap_aces_and_grade(frame: &mut ColorFrame, vignette: f32, grain: f32) {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let pixels = w * h;
+    if pixels == 0 || frame.rgb.len() < pixels {
+        return;
+    }
+    let vig = if vignette.is_finite() {
+        vignette.clamp(0.0, 0.75)
+    } else {
+        0.0
+    };
+    let gr = if grain.is_finite() {
+        grain.clamp(0.0, 0.05)
+    } else {
+        0.0
+    };
+    let inv_w = 1.0 / (w.max(1) as f32);
+    let inv_h = 1.0 / (h.max(1) as f32);
+
+    #[inline]
+    fn aces(x: f32) -> f32 {
+        let v = x * 0.6;
+        ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
+    }
+
+    for y in 0..h {
+        let ny = (y as f32 + 0.5) * inv_h * 2.0 - 1.0;
+        let row_off = y * w;
+        for x in 0..w {
+            let nx = (x as f32 + 0.5) * inv_w * 2.0 - 1.0;
+            let r2 = (nx * nx + ny * ny) * 0.5;
+            let v_att = (1.0 - vig * r2).clamp(0.25, 1.0);
+            let p = &mut frame.rgb[row_off + x];
+            let mut r = aces(sanitize_nonneg(p[0]) * v_att);
+            let mut g = aces(sanitize_nonneg(p[1]) * v_att);
+            let mut b = aces(sanitize_nonneg(p[2]) * v_att);
+            if gr > 1e-6 {
+                let hval = crate::math::hash2i(x as i32, y as i32, 0x71e3_9a1b);
+                let d = (crate::math::hash_to_signed_f32(hval)) * gr;
+                r = (r + d).clamp(0.0, 1.0);
+                g = (g + d).clamp(0.0, 1.0);
+                b = (b + d).clamp(0.0, 1.0);
+            }
+            p[0] = r;
+            p[1] = g;
+            p[2] = b;
+        }
+    }
+}
+
 /// Apply highlight thresholding, 2-pass dual-radius additive bloom, and soft atmospheric haze.
 pub fn apply_bloom_and_haze(frame: &mut ColorFrame, scratch: &mut PostBuffers, params: &PostParams) {
     let w = frame.w as usize;
@@ -157,63 +283,14 @@ pub fn apply_bloom_and_haze(frame: &mut ColorFrame, scratch: &mut PostBuffers, p
         return;
     }
 
-    scratch.ensure_size(pixels);
-    let thresh = if params.bloom_threshold.is_finite() {
-        params.bloom_threshold.clamp(0.0, 2.0)
-    } else {
-        0.70
-    };
-
-    if params.bloom_strength > 1e-5 {
-        for (dst, &src) in scratch.tight.iter_mut().zip(frame.rgb.iter()) {
-            *dst = [
-                (sanitize_nonneg(src[0]) - thresh).max(0.0),
-                (sanitize_nonneg(src[1]) - thresh).max(0.0),
-                (sanitize_nonneg(src[2]) - thresh).max(0.0),
-            ];
-        }
-
-        // Two box passes approximate Gaussian falloff smoothly while reusing 3 scratch buffers.
-        box_blur_separable(
-            &scratch.tight,
-            w,
-            h,
-            params.tight_radius,
-            &mut scratch.tmp,
-            &mut scratch.wide,
-        );
-        box_blur_separable(
-            &scratch.wide,
-            w,
-            h,
-            params.tight_radius,
-            &mut scratch.tmp,
-            &mut scratch.tight,
-        );
-
-        box_blur_separable(
-            &scratch.tight,
-            w,
-            h,
-            params.wide_radius,
-            &mut scratch.tmp,
-            &mut scratch.wide,
-        );
-
-        let w_tight = params.bloom_strength * 0.65;
-        let w_wide = params.bloom_strength * 0.45;
-        for i in 0..pixels {
-            frame.rgb[i][0] = sanitize_nonneg(frame.rgb[i][0])
-                + scratch.tight[i][0] * w_tight
-                + scratch.wide[i][0] * w_wide;
-            frame.rgb[i][1] = sanitize_nonneg(frame.rgb[i][1])
-                + scratch.tight[i][1] * w_tight
-                + scratch.wide[i][1] * w_wide;
-            frame.rgb[i][2] = sanitize_nonneg(frame.rgb[i][2])
-                + scratch.tight[i][2] * w_tight
-                + scratch.wide[i][2] * w_wide;
-        }
-    }
+    add_dual_radius_bloom_hdr(
+        frame,
+        scratch,
+        params.bloom_threshold,
+        params.bloom_strength,
+        params.tight_radius,
+        params.wide_radius,
+    );
 
     let haze_k = if params.haze_strength.is_finite() {
         params.haze_strength.clamp(0.0, 0.95)
@@ -295,5 +372,22 @@ mod tests {
         }
         // Adjacent pixel to firefly received bloom halo
         assert!(frame.get_rgb(33, 16).r > frame.get_rgb(2, 2).r);
+    }
+
+    #[test]
+    fn aces_tonemap_is_monotonic_bounded_and_deterministic() {
+        let mut frame = ColorFrame::new(32, 16);
+        frame.set_cell(0, 0, Rgb::new(0.2, 0.2, 0.2), MaterialTag::Solid);
+        frame.set_cell(1, 0, Rgb::new(2.0, 2.0, 2.0), MaterialTag::Solid);
+        frame.set_cell(2, 0, Rgb::new(12.0, 12.0, 12.0), MaterialTag::Solid);
+        frame.set_cell(3, 0, Rgb::new(f32::NAN, -1.0, f32::INFINITY), MaterialTag::Solid);
+
+        tonemap_aces_and_grade(&mut frame, 0.14, 0.0);
+        let a = frame.get_rgb(0, 0).r;
+        let b = frame.get_rgb(1, 0).r;
+        let c = frame.get_rgb(2, 0).r;
+        assert!(a < b && b < c && c <= 1.0);
+        let san = frame.get_rgb(3, 0);
+        assert!(san.r.is_finite() && san.g.is_finite() && san.b.is_finite());
     }
 }

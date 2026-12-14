@@ -2,12 +2,12 @@
 
 ## Scope & Hardening Model
 
-`nullcast` treats untrusted `.bscene` files, external Netpbm streams (`.pgm` / `.ppm` / raw gray), `.bvid` binary containers, and `Bit-Exact` WASM buffers defensively:
+`nullcast` treats untrusted `.bscene` files, external PNG/Netpbm images (`.png` / `.pgm` / `.ppm` / raw gray), `.bvid` binary containers, `assets_bank/manifest.json` packs, `nullcast mcp` JSON-RPC inputs, and WASM buffers defensively:
 
-- `#![forbid(unsafe_code)]` across `src/` and integration tests.
-- Strict parser/codec resource ceilings in `src/dsl.rs` and `src/codec.rs` (`MAX_WIDTH = 2048`, `MAX_HEIGHT = 2048`, `MAX_PIXELS = 2_000_000`, `MAX_FRAMES = 18_000`, `MAX_FPS = 240`, `MAX_PRIMITIVES = 4096`, `MAX_SCENE_FILE_BYTES = 1 MiB`).
-- Path-traversal rejection (`..` components rejected) via `validate_output_path` for generated output artifacts.
-- Bounds-checked `.bvid` packet length decoding and trailing `BVIX` seek-table verification covered by adversarial mutation tests in `tests/codec_hardening.rs`.
+- `#![forbid(unsafe_code)]` across `src/`, `wasm/`, and integration tests.
+- Strict parser/codec resource ceilings in `src/dsl.rs`, `src/png.rs`, and `src/codec.rs` (`MAX_WIDTH = 2048`, `MAX_HEIGHT = 2048`, `MAX_PIXELS = 2_000_000`, `MAX_STILL_PIXELS = 2_500_000` for `pipeline pathtrace`, `MAX_FRAMES = 18_000`, `MAX_FPS = 240`, `MAX_PRIMITIVES = 4096`, `MAX_STEPS_LIMIT = 384`, `MAX_SAMPLES_LIMIT = 512`, `MAX_BOUNCES_LIMIT = 8`, `MAX_SCENE_FILE_BYTES = 1 MiB`, `MAX_PNG_FILE_BYTES = 24 MiB`).
+- Path-traversal rejection (`..` and escaping symlinks/paths rejected) via `validate_output_path` and sandboxed `AssetBank` / `nullcast mcp` resolvers.
+- Bounds-checked `.bvid` packet length decoding, RFC 1951 Inflate decompression limits, and trailing `BVIX` seek-table verification covered by adversarial mutation tests in `tests/codec_hardening.rs`.
 
 ## Reporting a Vulnerability
 

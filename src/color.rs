@@ -1,5 +1,5 @@
 use crate::codec::Sha256;
-use crate::math::{hash2i, hash_to_unit_f32, smoothstep};
+use crate::math::{hash2i, hash3i, hash_to_unit_f32, smoothstep};
 
 /// Linear RGB color triplet used throughout the CPU atmospheric pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -36,6 +36,20 @@ impl Rgb {
     #[inline]
     pub fn scale(self, s: f32) -> Self {
         Self::new(self.r * s, self.g * s, self.b * s)
+    }
+
+    #[inline]
+    pub fn powf(self, e: f32) -> Self {
+        Self::new(
+            self.r.max(0.0).powf(e),
+            self.g.max(0.0).powf(e),
+            self.b.max(0.0).powf(e),
+        )
+    }
+
+    #[inline]
+    pub fn exp(self) -> Self {
+        Self::new(self.r.exp(), self.g.exp(), self.b.exp())
     }
 
     #[inline]
@@ -266,6 +280,67 @@ pub fn fbm_2d(x: f32, y: f32, octaves: u32, seed: u32) -> f32 {
         let n = value_noise_2d(
             x * freq,
             y * freq,
+            seed.wrapping_add(i.wrapping_mul(0x9e37_79b9)),
+        );
+        sum += n * amp;
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.03;
+    }
+
+    if norm > 0.0 {
+        (sum / norm).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Deterministic 3D smooth value noise in `[0.0, 1.0]` using `hash3i`.
+#[inline]
+pub fn value_noise_3d(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let iz = z.floor() as i32;
+    let fx = x - (ix as f32);
+    let fy = y - (iy as f32);
+    let fz = z - (iz as f32);
+
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+
+    let c000 = hash_to_unit_f32(hash3i(ix, iy, iz, seed));
+    let c100 = hash_to_unit_f32(hash3i(ix + 1, iy, iz, seed));
+    let c010 = hash_to_unit_f32(hash3i(ix, iy + 1, iz, seed));
+    let c110 = hash_to_unit_f32(hash3i(ix + 1, iy + 1, iz, seed));
+    let c001 = hash_to_unit_f32(hash3i(ix, iy, iz + 1, seed));
+    let c101 = hash_to_unit_f32(hash3i(ix + 1, iy, iz + 1, seed));
+    let c011 = hash_to_unit_f32(hash3i(ix, iy + 1, iz + 1, seed));
+    let c111 = hash_to_unit_f32(hash3i(ix + 1, iy + 1, iz + 1, seed));
+
+    let x00 = c000 + (c100 - c000) * ux;
+    let x10 = c010 + (c110 - c010) * ux;
+    let x01 = c001 + (c101 - c001) * ux;
+    let x11 = c011 + (c111 - c011) * ux;
+
+    let y0 = x00 + (x10 - x00) * uy;
+    let y1 = x01 + (x11 - x01) * uy;
+    y0 + (y1 - y0) * uz
+}
+
+/// Multi-octave deterministic 3D fractal Brownian motion (`fbm`) normalized into `[0.0, 1.0]`.
+pub fn fbm_3d(x: f32, y: f32, z: f32, octaves: u32, seed: u32) -> f32 {
+    let oct = octaves.clamp(1, 6);
+    let mut amp = 0.5f32;
+    let mut freq = 1.0f32;
+    let mut sum = 0.0f32;
+    let mut norm = 0.0f32;
+
+    for i in 0..oct {
+        let n = value_noise_3d(
+            x * freq,
+            y * freq,
+            z * freq,
             seed.wrapping_add(i.wrapping_mul(0x9e37_79b9)),
         );
         sum += n * amp;

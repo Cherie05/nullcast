@@ -34,7 +34,12 @@ Every module inside `nullcast` is an original clean-room Rust implementation, an
 
 - **Built-In Lossless PNG, RFC 8259 JSON & JSON-RPC 2.0 MCP (`src/png.rs`, `src/json.rs`, `src/mcp.rs`):**
   - **PNG:** Implements the public W3C Portable Network Graphics specification (uncompressed RFC 1951 DEFLATE `BTYPE=00` writer + full Inflate decoder with Adler-32 and CRC-32) with zero external crates.
-  - **Optional AI Prompting Only (`prompts/GEMINI_PROMPT.md`, `tools/gemini_prompt.py`, `src/mcp.rs`):** `nullcast` contains **zero neural weights, ML models, or GPU shaders**. External Gemini prompting and the optional `nullcast mcp` STDIO server exist solely to write `.bscene` text recipes referencing built-in/user-supplied pixel stamps while all image/GIF synthesis runs deterministically on local CPU.
+  - **Optional AI Prompting Only (`prompts/GEMINI_PROMPT.md`, `tools/gemini_prompt.py`, `src/mcp.rs`):** `nullcast` contains **zero neural weights, ML models, or GPU shaders**. External Gemini prompting and the optional `nullcast mcp` STDIO server exist solely to write `.bscene` text recipes referencing built-in/user-supplied pixel stamps and PBR materials while all image/GIF synthesis runs deterministically on local CPU.
+- **Physically Based Path Tracing, QMC Sampling, Tone Mapping & Denoising (`src/pathtrace.rs`, `src/denoise.rs`, `src/post.rs`, `src/assets.rs`):**
+  - **Microfacet BRDF & Dielectrics:** Implements GGX Trowbridge-Reitz normal distribution & Smith masking-shadowing (Bruce Walter et al., *EGSR*, 2007), Fresnel reflectance approximation (Christophe Schlick, *Computer Graphics Forum*, 1994), and classical Snell's law + Beer-Lambert volume absorption.
+  - **Monte Carlo QMC & Adaptive Variance:** Deterministic Halton radical-inverse sequence (J. H. Halton, 1960) with Cranley-Patterson toroidal scrambling and streaming variance estimation (B. P. Welford, 1962).
+  - **Edge-Avoiding À-Trous Wavelet Denoiser (`src/denoise.rs`):** Implements the multi-pass 5×5 à-trous B3-spline bilateral wavelet filter guided by albedo, world-space normal, and depth buffers following **Holger Dammertz, Daniel Sewtz, Johannes Hanika & Hendrik P. A. Lensch**, *"Edge-Avoiding À-Trous Wavelet Transform for Fast Global Illumination Filtering"* (*HPG*, 2010).
+  - **Filmic Tone Mapping & Procedural Sky (`src/post.rs`, `src/pathtrace.rs`):** Applies the scalar ACES filmic tone curve approximation published by **Krzysztof Narkowicz** alongside analytical Rayleigh/Mie sky scattering approximations and procedural seamless triplanar textures generated locally with zero external texture packs.
 
 ---
 

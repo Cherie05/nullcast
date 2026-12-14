@@ -7,6 +7,7 @@ pub mod accel;
 pub mod assets;
 pub mod codec;
 pub mod color;
+pub mod denoise;
 pub mod dsl;
 pub mod gif;
 pub mod ingest;
@@ -14,6 +15,7 @@ pub mod json;
 pub mod layers;
 pub mod math;
 pub mod mcp;
+pub mod pathtrace;
 pub mod png;
 pub mod post;
 pub mod present;
@@ -131,7 +133,7 @@ impl From<io::Error> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Effective runtime overrides supplied via CLI flags.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CliOverrides {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -139,6 +141,8 @@ pub struct CliOverrides {
     pub loop_flag: Option<bool>,
     pub threads: Option<usize>,
     pub reproject: Option<bool>,
+    pub samples: Option<u32>,
+    pub exposure: Option<f32>,
 }
 
 /// Resolve thread count safely: explicit `--threads N` (clamped >= 1) or

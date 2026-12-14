@@ -1,4 +1,4 @@
-use crate::dsl::{BiomeConfig, BiomeKind, CsgOp, SceneSpec};
+use crate::dsl::{BiomeConfig, BiomeKind, CsgOp, SceneSpec, Shape};
 use crate::math::{Aabb, Vec3};
 use crate::sdf::{
     apply_csg, apply_csg_color, color_hit_for_biome, eval_biome, AnimTime, ColorSdfHit,
@@ -277,6 +277,7 @@ pub struct SceneAccel {
     pub unbounded_pre: Vec<CompiledPrim>,
     pub csg_tail: Vec<CompiledPrim>,
     pub biome: BiomeConfig,
+    pub material_names: Vec<String>,
 }
 
 impl SceneAccel {
@@ -284,10 +285,24 @@ impl SceneAccel {
         let mut bounded_pre = Vec::new();
         let mut unbounded_pre = Vec::new();
         let mut csg_tail = Vec::new();
+        let mut material_names: Vec<String> = Vec::new();
         let mut seen_non_union = false;
 
         for p in &spec.primitives {
-            let compiled = CompiledPrim::compile(p);
+            let mat_id = if let Some(ref name) = p.material {
+                if let Some(pos) = material_names.iter().position(|n| n == name) {
+                    pos.min(u16::MAX as usize - 1) as u16
+                } else if material_names.len() < (u16::MAX as usize) {
+                    let id = material_names.len() as u16;
+                    material_names.push(name.clone());
+                    id
+                } else {
+                    u16::MAX
+                }
+            } else {
+                u16::MAX
+            };
+            let compiled = CompiledPrim::compile_with_material(p, mat_id);
             if !seen_non_union && matches!(compiled.op, CsgOp::Union) {
                 if compiled.is_bounded() {
                     bounded_pre.push(compiled);
@@ -305,14 +320,23 @@ impl SceneAccel {
             unbounded_pre,
             csg_tail,
             biome: spec.biome.clone(),
+            material_names,
         }
     }
 
     #[inline]
     pub fn eval(&self, p: Vec3, anim: AnimTime) -> SdfHit {
+        self.eval_filtered(p, anim, false)
+    }
+
+    #[inline]
+    pub fn eval_filtered(&self, p: Vec3, anim: AnimTime, skip_water: bool) -> SdfHit {
         let mut acc = self.bvh.query(p, SdfHit::FAR);
 
         for prim in &self.unbounded_pre {
+            if skip_water && matches!(prim.shape, Shape::WaterPlane { .. }) {
+                continue;
+            }
             let d = prim.eval_dist(p);
             if d < acc.dist {
                 acc.dist = d;
@@ -321,6 +345,9 @@ impl SceneAccel {
         }
 
         for prim in &self.csg_tail {
+            if skip_water && matches!(prim.shape, Shape::WaterPlane { .. }) {
+                continue;
+            }
             let d = prim.eval_dist(p);
             acc = apply_csg(acc, d, prim.albedo, prim.op);
         }
@@ -337,9 +364,16 @@ impl SceneAccel {
 
     /// Evaluate full RGB/emissive material properties at a raymarch surface point `p`.
     pub fn eval_color(&self, p: Vec3, anim: AnimTime) -> ColorSdfHit {
+        self.eval_color_filtered(p, anim, false)
+    }
+
+    pub fn eval_color_filtered(&self, p: Vec3, anim: AnimTime, skip_water: bool) -> ColorSdfHit {
         let mut acc = self.bvh.query_color(p, ColorSdfHit::FAR);
 
         for prim in &self.unbounded_pre {
+            if skip_water && matches!(prim.shape, Shape::WaterPlane { .. }) {
+                continue;
+            }
             let d = prim.eval_dist(p);
             if d < acc.dist {
                 acc = ColorSdfHit::from_prim(d, prim);
@@ -347,6 +381,9 @@ impl SceneAccel {
         }
 
         for prim in &self.csg_tail {
+            if skip_water && matches!(prim.shape, Shape::WaterPlane { .. }) {
+                continue;
+            }
             let d = prim.eval_dist(p);
             acc = apply_csg_color(acc, d, prim);
         }
@@ -451,6 +488,7 @@ mod tests {
                 emissive: crate::color::Rgb::BLACK,
                 roughness: 0.45,
                 pattern: crate::dsl::SurfacePattern::Solid,
+                ..PrimitiveSpec::default()
             }));
         }
 

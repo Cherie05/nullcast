@@ -40,9 +40,9 @@ Streams sorted `.pgm` (`P5`) / `.ppm` (`P6`) directories or piped `stdin` (`P5`/
 
 ### `export` — Built-In Pure-Rust PNG, GIF89a, PPM (`P6`) & ANSI (`ascii-rgb`/`bin`)
 ```bash
-nullcast export <in.bvid|scene.bscene> -o <out.png|out.gif|out.ppm|out.ansi|-> [--scale 1|2|3] [--loop] [--frame N | --time T] [--width W --height H] [--threads|-t N] [--asset-dir <dir>]
+nullcast export <in.bvid|scene.bscene> -o <out.png|out.gif|out.ppm|out.ansi|-> [--scale 1|2|3] [--loop] [--frame N | --time T] [--width W --height H] [--samples N] [--exposure F] [--threads|-t N] [--asset-dir <dir>]
 ```
-- **`.png`**: Writes a lossless 24-bit RGB PNG still cleanly on CPU (`BTYPE=00` stored DEFLATE stream + Adler-32 + CRC-32) for frame `--frame N` or timestamp `--time T`.
+- **`.png`**: Writes a lossless 24-bit RGB PNG still cleanly on CPU (`BTYPE=00` stored DEFLATE stream + Adler-32 + CRC-32) for frame `--frame N` or timestamp `--time T` (`--samples N` and `--exposure F` override `pipeline pathtrace` settings).
 - **`.gif`**: Streams `1bit` scenes/`.bvid` through a 2-color LZW encoder and `pipeline color` scenes through a 256-color perceptual `6×7×6 + 4 grays` Bayer-dithered GIF89a encoder in O(1) RAM.
 - **`.ppm` or `-` (`stdout`)**: Streams binary Netpbm `P6` (`RGB`, scaled by `--scale 1|2|3`) straight to file or pipe (e.g., `ffmpeg -f image2pipe -vcodec ppm`).
 - **`.ansi`**: Streams DEC 2026 synchronized `--mode ascii-rgb` (`color`) or `--mode bin` (`1bit`) ANSI sequences cleanly without interactive pacing delay.
@@ -74,9 +74,9 @@ Decodes and validates headers, `I`/`P_v1`/`P_v2`/`RAW` packets, trailing `BVIX` 
 
 ### `bench` — Performance & Determinism Gate
 ```bash
-nullcast bench <scene.bscene> [--asset-dir <dir>]
+nullcast bench <scene.bscene> [--asset-dir <dir>] [--samples N] [--exposure F] [--width W --height H]
 ```
-Measures live microseconds/frame, `-t 1` and `-t 4` bake timings, `.bvid` compression ratio, and enforces identical SHA-256 hashes between `-t 1` and `-t 4`.
+Measures live microseconds/frame (or single still render time for `pipeline pathtrace`), `-t 1` and `-t 4` timings, `.bvid` compression ratio, and enforces identical SHA-256 hashes between `-t 1` and `-t 4`.
 
 ---
 
@@ -157,10 +157,50 @@ Any `sphere`, `box`, `capsule`, `cylinder`, `cone`, or `plane` accepts optional 
 
 ---
 
+## Photorealistic Still Path Tracer (`v0.9.0`)
+
+Set `pipeline pathtrace` to render high-detail, physically inspired HD/Full-HD `.png` stills (`up to 2,500,000 pixels`, e.g., `1280×720` or `1920×1080`) cleanly on CPU with multi-bounce GI, thin-lens depth of field, Cook-Torrance GGX, dielectric glass/water refraction, volumetric sky/clouds/god-rays, triplanar PBR materials, and 5-pass Edge-Avoiding À-Trous denoising:
+
+```text
+pipeline pathtrace
+
+render {
+    width 1280
+    height 720
+    samples 24                  # 1..=512 spp (Halton + Cranley-Patterson QMC)
+    max_bounces 4               # 1..=8 GI/reflection/refraction bounces
+    max_steps 180               # up to 384 sphere-trace steps
+    max_dist 140.0
+    aperture 0.015              # thin-lens bokeh aperture (0 = pinhole)
+    focus_dist 8.0
+    exposure 1.20
+    adaptive_tol 0.015          # Welford variance early-stop threshold
+    denoise true                # normal-guarded despeckle + 5-pass À-Trous wavelet denoiser
+}
+
+light {
+    dir 0.24 0.24 -0.94
+    color 2.25 1.48 0.96
+    sky_top "#0b2458"
+    sky_horizon "#f2945a"
+    sun_size 0.036
+    cloud_coverage 0.44
+    cloud_density 0.78
+    god_rays 0.16
+    sky_exposure 1.15
+}
+```
+
+### `pipeline pathtrace` Shapes & PBR Properties
+- **Additional shapes:** `torus { pos x y z rot rx ry rz major R minor r }`, `round_cone { pos x y z r1 R1 r2 R2 height h }`, `terrain { y y0 height amp freq f octaves 4 snow_height h seed s bump_amp 0.42 bump_scale 2.0 }`, `water_plane { y y0 wave_amp 0.018 wave_freq 1.5 seed s absorption "#0c4252" ior 1.333 transmission 0.90 }`.
+- **PBR material fields:** `material "marble_veined"|"wood_oak"|"cobble_wet"|"concrete_rough"|"brick_aged"` (built-in `128×128` seamless triplanar maps + optional `materials` entries in `assets_bank/manifest.json`), `metallic`, `roughness`, `ior`, `transmission`, `clearcoat`, `absorption`, `wetness`, `bump_amp`, `bump_scale`, `emissive r g b`, and `pattern marble|wood|rock|brick|sand|water`.
+
+---
+
 ## AI-Assisted Prompting (Gemini & Optional MCP)
 
 Use AI strictly for **prompting `.bscene` text recipes** — all rendering stays 100% deterministic on CPU:
 
-- **Gemini Web / AI Studio (zero API key):** Copy [`prompts/GEMINI_PROMPT.md`](prompts/GEMINI_PROMPT.md) or run `python3 tools/gemini_prompt.py --show-prompt "<your idea>"`, paste Gemini's `.bscene` response into a file, and run `nullcast export scene.bscene -o out.png --width 640 --height 360 --frame 30` (or `--scale 2`).
-- **Gemini REST API (`GEMINI_API_KEY`, stdlib-only Python):** `python3 tools/gemini_prompt.py "<your idea>" -o out.png [--width 640 --height 360] [--scale 1|2|3] [--scene-out scene.bscene]` (pass `-o out.gif` for an animated GIF89a loop).
+- **Gemini Web / AI Studio (zero API key):** Copy [`prompts/GEMINI_PROMPT.md`](prompts/GEMINI_PROMPT.md) or run `python3 tools/gemini_prompt.py --show-prompt "<your idea>"`, paste Gemini's `.bscene` response into a file, and run `nullcast export scene.bscene -o out.png --width 1280 --height 720 --samples 24`.
+- **Gemini REST API (`GEMINI_API_KEY`, stdlib-only Python):** `python3 tools/gemini_prompt.py "<your idea>" -o out.png [--width 1280 --height 720] [--samples 24] [--exposure 1.2] [--scale 1|2|3] [--scene-out scene.bscene]` (pass `-o out.gif` for an animated GIF89a loop).
 - **Optional MCP Server (`nullcast mcp`):** For MCP clients that prefer structured tool discovery (`search_assets`, `list_palettes`, `get_scene_syntax`, `render_preview`, `export_scene`) while still only authoring `.bscene` recipes on top of the CPU engine.

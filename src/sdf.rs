@@ -1,6 +1,6 @@
 use std::f32::consts::{PI, TAU};
 
-use crate::color::Rgb;
+use crate::color::{fbm_2d, Rgb};
 use crate::dsl::{BiomeConfig, BiomeKind, CsgOp, PrimitiveSpec, Shape, SurfacePattern};
 use crate::math::{
     hash2i, hash_to_signed_f32, hash_to_unit_f32, smooth_max, smooth_min, splitmix64, Aabb, Vec3,
@@ -20,7 +20,7 @@ impl SdfHit {
     };
 }
 
-/// Rich material payload evaluated on color-pipeline ray hits.
+/// Rich material payload evaluated on color & pathtrace ray hits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorSdfHit {
     pub dist: f32,
@@ -28,6 +28,17 @@ pub struct ColorSdfHit {
     pub emissive: Rgb,
     pub roughness: f32,
     pub pattern: SurfacePattern,
+    pub metallic: f32,
+    pub ior: f32,
+    pub transmission: f32,
+    pub clearcoat: f32,
+    pub absorption: Rgb,
+    pub bump_amp: f32,
+    pub bump_scale: f32,
+    pub wetness: f32,
+    pub snow_height: f32,
+    pub terrain_seed: u32,
+    pub material_id: u16,
 }
 
 impl ColorSdfHit {
@@ -37,16 +48,44 @@ impl ColorSdfHit {
         emissive: Rgb::BLACK,
         roughness: 0.45,
         pattern: SurfacePattern::Solid,
+        metallic: 0.0,
+        ior: 1.5,
+        transmission: 0.0,
+        clearcoat: 0.0,
+        absorption: Rgb::new(0.08, 0.04, 0.02),
+        bump_amp: 0.0,
+        bump_scale: 4.0,
+        wetness: 0.0,
+        snow_height: 1e6,
+        terrain_seed: 1337,
+        material_id: u16::MAX,
     };
 
     #[inline]
     pub fn from_prim(dist: f32, prim: &CompiledPrim) -> Self {
+        let (snow_height, terrain_seed) = match prim.shape {
+            Shape::Terrain {
+                snow_height, seed, ..
+            } => (snow_height, seed),
+            _ => (1e6, 1337),
+        };
         Self {
             dist,
             color: prim.color,
             emissive: prim.emissive,
             roughness: prim.roughness,
             pattern: prim.pattern,
+            metallic: prim.metallic,
+            ior: prim.ior,
+            transmission: prim.transmission,
+            clearcoat: prim.clearcoat,
+            absorption: prim.absorption,
+            bump_amp: prim.bump_amp,
+            bump_scale: prim.bump_scale,
+            wetness: prim.wetness,
+            snow_height,
+            terrain_seed,
+            material_id: prim.material_id,
         }
     }
 }
@@ -66,10 +105,23 @@ pub struct CompiledPrim {
     pub emissive: Rgb,
     pub roughness: f32,
     pub pattern: SurfacePattern,
+    pub metallic: f32,
+    pub ior: f32,
+    pub transmission: f32,
+    pub clearcoat: f32,
+    pub absorption: Rgb,
+    pub bump_amp: f32,
+    pub bump_scale: f32,
+    pub wetness: f32,
+    pub material_id: u16,
 }
 
 impl CompiledPrim {
     pub fn compile(spec: &PrimitiveSpec) -> Self {
+        Self::compile_with_material(spec, u16::MAX)
+    }
+
+    pub fn compile_with_material(spec: &PrimitiveSpec, material_id: u16) -> Self {
         let deg_to_rad = PI / 180.0;
         let rot_rad = spec.rot_deg.scale(deg_to_rad);
         let has_rot = rot_rad.length_sq() > 1e-10;
@@ -87,11 +139,24 @@ impl CompiledPrim {
             emissive: spec.emissive,
             roughness: spec.roughness,
             pattern: spec.pattern,
+            metallic: spec.metallic,
+            ior: spec.ior,
+            transmission: spec.transmission,
+            clearcoat: spec.clearcoat,
+            absorption: spec.absorption,
+            bump_amp: spec.bump_amp,
+            bump_scale: spec.bump_scale,
+            wetness: spec.wetness,
+            material_id,
         }
     }
 
     pub fn is_bounded(&self) -> bool {
-        !self.has_repeat && !matches!(self.shape, Shape::Plane { .. })
+        !self.has_repeat
+            && !matches!(
+                self.shape,
+                Shape::Plane { .. } | Shape::Terrain { .. } | Shape::WaterPlane { .. }
+            )
     }
 
     /// Compute a conservative world-space AABB for bounded primitives.
@@ -130,7 +195,17 @@ impl CompiledPrim {
                 Vec3::new(-radius, -0.5 * height, -radius),
                 Vec3::new(radius, 0.5 * height, radius),
             ),
-            Shape::Plane { .. } => return None,
+            Shape::Torus { major, minor } => {
+                let r = major + minor;
+                Aabb::new(Vec3::new(-r, -minor, -r), Vec3::new(r, minor, r))
+            }
+            Shape::Ellipsoid { radii } => Aabb::new(radii.scale(-1.0), radii),
+            Shape::RoundCone { r1, r2, height } => {
+                let r = r1.max(r2);
+                let hy = 0.5 * height + r;
+                Aabb::new(Vec3::new(-r, -hy, -r), Vec3::new(r, hy, r))
+            }
+            Shape::Plane { .. } | Shape::Terrain { .. } | Shape::WaterPlane { .. } => return None,
         };
 
         if !self.has_rot {
@@ -199,6 +274,93 @@ pub fn eval_shape(shape: Shape, p: Vec3) -> f32 {
         } => sd_cylinder(p, radius, half_height),
         Shape::Cone { radius, height } => sd_cone(p, radius, height),
         Shape::Plane { normal, offset } => p.dot(normal) + offset,
+        Shape::Torus { major, minor } => {
+            let q = (p.x * p.x + p.z * p.z).sqrt() - major;
+            (q * q + p.y * p.y).sqrt() - minor
+        }
+        Shape::Ellipsoid { radii } => {
+            let rx = radii.x.max(1e-4);
+            let ry = radii.y.max(1e-4);
+            let rz = radii.z.max(1e-4);
+            let k0 = Vec3::new(p.x / rx, p.y / ry, p.z / rz).length();
+            let k1 = Vec3::new(p.x / (rx * rx), p.y / (ry * ry), p.z / (rz * rz)).length();
+            if k1 > 1e-8 {
+                k0 * (k0 - 1.0) / k1
+            } else {
+                -rx.min(ry).min(rz)
+            }
+        }
+        Shape::RoundCone { r1, r2, height } => sd_round_cone(p, r1, r2, height),
+        Shape::Terrain {
+            height,
+            freq,
+            octaves,
+            snow_height: _,
+            seed,
+        } => {
+            let max_peak = height * 0.70;
+            if p.y > max_peak + 0.35 {
+                return (p.y - max_peak) * 0.52;
+            }
+            let h = terrain_height(p.x, p.z, height, freq, octaves, seed);
+            (p.y - h) * 0.52
+        }
+        Shape::WaterPlane {
+            y,
+            wave_amp,
+            wave_freq,
+            seed,
+        } => {
+            let max_wave = y + wave_amp * 0.90;
+            if p.y > max_wave + 0.12 {
+                return (p.y - max_wave) * 0.72;
+            }
+            let wy = water_wave_height(p.x, p.z, wave_amp, wave_freq, seed);
+            (p.y - (y + wy)) * 0.72
+        }
+    }
+}
+
+#[inline]
+pub fn terrain_height(x: f32, z: f32, height: f32, freq: f32, octaves: u32, seed: u32) -> f32 {
+    let oct = octaves.clamp(1, 4);
+    let n1 = fbm_2d(x * freq, z * freq, oct, seed);
+    let ridge =
+        1.0 - (fbm_2d(x * freq * 1.45 + 13.7, z * freq * 1.45 - 7.3, 2, seed ^ 0x51a7) * 2.0 - 1.0).abs();
+    let blended = 0.56 * n1 + 0.44 * ridge * ridge;
+    (blended - 0.32) * height
+}
+
+#[inline]
+pub fn water_wave_height(x: f32, z: f32, amp: f32, freq: f32, seed: u32) -> f32 {
+    if amp <= 1e-6 {
+        return 0.0;
+    }
+    let w1 = (x * freq + z * freq * 0.42).sin();
+    let w2 = (z * freq * 1.35 - x * freq * 0.68 + 1.1).sin();
+    let chop = fbm_2d(x * freq * 0.75, z * freq * 0.75, 3, seed) - 0.5;
+    amp * (0.45 * w1 + 0.30 * w2 + 0.55 * chop)
+}
+
+#[inline]
+pub fn sd_round_cone(p: Vec3, r1: f32, r2: f32, h: f32) -> f32 {
+    let qx = (p.x * p.x + p.z * p.z).sqrt();
+    let qy = p.y + 0.5 * h;
+    let b = (r1 - r2) / h.max(1e-5);
+    if b >= 1.0 {
+        return (qx * qx + qy * qy).sqrt() - r1;
+    }
+    if b <= -1.0 {
+        return (qx * qx + (qy - h) * (qy - h)).sqrt() - r2;
+    }
+    let a = (1.0 - b * b).max(0.0).sqrt();
+    let k = qx * (-b) + qy * a;
+    if k < 0.0 {
+        (qx * qx + qy * qy).sqrt() - r1
+    } else if k > a * h {
+        (qx * qx + (qy - h) * (qy - h)).sqrt() - r2
+    } else {
+        qx * a + qy * b - r1
     }
 }
 
@@ -324,12 +486,37 @@ pub fn apply_csg_color(acc: ColorSdfHit, prim_dist: f32, prim: &CompiledPrim) ->
             } else {
                 0.0
             };
+            let (prim_snow, prim_seed) = match prim.shape {
+                Shape::Terrain {
+                    snow_height, seed, ..
+                } => (snow_height, seed),
+                _ => (1e6, 1337),
+            };
             ColorSdfHit {
                 dist: d,
                 color: acc.color.lerp(prim.color, h),
                 emissive: acc.emissive.lerp(prim.emissive, h),
                 roughness: acc.roughness + (prim.roughness - acc.roughness) * h,
                 pattern: if h >= 0.5 { prim.pattern } else { acc.pattern },
+                metallic: acc.metallic + (prim.metallic - acc.metallic) * h,
+                ior: acc.ior + (prim.ior - acc.ior) * h,
+                transmission: acc.transmission + (prim.transmission - acc.transmission) * h,
+                clearcoat: acc.clearcoat + (prim.clearcoat - acc.clearcoat) * h,
+                absorption: acc.absorption.lerp(prim.absorption, h),
+                bump_amp: acc.bump_amp + (prim.bump_amp - acc.bump_amp) * h,
+                bump_scale: acc.bump_scale + (prim.bump_scale - acc.bump_scale) * h,
+                wetness: acc.wetness + (prim.wetness - acc.wetness) * h,
+                snow_height: if h >= 0.5 { prim_snow } else { acc.snow_height },
+                terrain_seed: if h >= 0.5 {
+                    prim_seed
+                } else {
+                    acc.terrain_seed
+                },
+                material_id: if h >= 0.5 {
+                    prim.material_id
+                } else {
+                    acc.material_id
+                },
             }
         }
         CsgOp::Subtract => {
@@ -399,6 +586,17 @@ pub fn color_hit_for_biome(kind: BiomeKind, hit: SdfHit) -> ColorSdfHit {
         emissive,
         roughness,
         pattern,
+        metallic: 0.0,
+        ior: 1.5,
+        transmission: 0.0,
+        clearcoat: 0.0,
+        absorption: ColorSdfHit::FAR.absorption,
+        bump_amp: 0.0,
+        bump_scale: 4.0,
+        wetness: 0.0,
+        snow_height: 1e6,
+        terrain_seed: 1337,
+        material_id: u16::MAX,
     }
 }
 

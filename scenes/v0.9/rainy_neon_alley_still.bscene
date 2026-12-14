@@ -1,0 +1,148 @@
+# Engine v0.9.0 — Rainy Neon Cobblestone Alley Still (`pipeline pathtrace`)
+# Render 720p HD still:
+#   ./target/release/nullcast export scenes/v0.9/rainy_neon_alley_still.bscene -o alley.png --width 1280 --height 720 --samples 32
+
+pipeline pathtrace
+
+render {
+    width 1280
+    height 720
+    samples 36
+    max_bounces 4
+    max_steps 180
+    max_dist 100.0
+    aperture 0.022
+    focus_dist 6.4
+    exposure 1.38
+    adaptive_tol 0.015
+    denoise true
+}
+
+atmosphere {
+    bloom_threshold 1.15
+    bloom_strength 0.75
+}
+
+camera {
+    pos 0.0 1.25 6.8
+    target 0.0 1.35 -6.0
+    fov 48
+}
+
+light {
+    dir -0.35 0.55 -0.75
+    color 0.65 0.82 1.22
+    sky_top "#061028"
+    sky_horizon "#223462"
+    fog_color "#141e38"
+    fog_density 0.024
+    sun_size 0.03
+    cloud_coverage 0.35
+    cloud_density 0.65
+    god_rays 0.22
+    sky_exposure 0.95
+}
+
+plane {
+    y 0.0
+    material "cobble_wet"
+    wetness 0.76
+    roughness 0.32
+}
+
+box {
+    pos -3.3 2.6 -2.0
+    size 1.6 5.4 20.0
+    material "brick_aged"
+    wetness 0.25
+}
+box {
+    pos 3.3 2.6 -2.0
+    size 1.6 5.4 20.0
+    material "brick_aged"
+    wetness 0.25
+}
+
+box {
+    pos -2.3 3.4 0.5
+    size 0.6 0.25 6.0
+    material "concrete_rough"
+}
+box {
+    pos 2.3 3.8 -2.5
+    size 0.6 0.25 6.0
+    material "concrete_rough"
+}
+# Open back archway framing distant glowing street portal
+box {
+    pos -1.85 3.0 -12.5
+    size 2.8 6.5 1.0
+    material "concrete_rough"
+}
+box {
+    pos 1.85 3.0 -12.5
+    size 2.8 6.5 1.0
+    material "concrete_rough"
+}
+box {
+    pos 0.0 5.1 -12.5
+    size 4.2 2.4 1.0
+    material "concrete_rough"
+}
+
+cylinder {
+    pos -2.35 1.6 0.2
+    radius 0.10
+    height 3.2
+    color "#b0bac6"
+    metallic 0.92
+    roughness 0.22
+}
+cylinder {
+    pos 1.95 0.45 2.0
+    radius 0.14
+    height 0.9
+    color "#8a96a6"
+    metallic 0.88
+    roughness 0.28
+}
+cylinder {
+    pos -1.85 0.45 1.2
+    radius 0.14
+    height 0.9
+    color "#8a96a6"
+    metallic 0.88
+    roughness 0.28
+}
+
+box {
+    pos -2.42 2.25 0.4
+    size 0.12 0.22 2.4
+    round 0.03
+    color "#00f0ff"
+    emissive 0.15 4.8 6.4
+    roughness 0.1
+}
+box {
+    pos 2.42 2.55 -1.8
+    size 0.12 0.30 2.0
+    round 0.03
+    color "#ff2d78"
+    emissive 6.2 0.35 2.6
+    roughness 0.1
+}
+box {
+    pos 0.0 2.85 -11.9
+    size 2.0 0.30 0.18
+    round 0.04
+    color "#ffaa33"
+    emissive 5.8 3.2 0.7
+    roughness 0.1
+}
+sphere {
+    pos -1.75 2.65 2.2
+    radius 0.20
+    color "#ffe6a8"
+    emissive 5.5 3.6 1.4
+    roughness 0.1
+}

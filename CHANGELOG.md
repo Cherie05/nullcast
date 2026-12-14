@@ -2,6 +2,19 @@
 
 All notable changes to **`nullcast`** are documented in this file.
 
+## [0.9.0] — Photorealistic Still-Image CPU Path Tracer (`2026-12-14`)
+
+### Added
+- **Monte Carlo CPU Path Tracer (`src/pathtrace.rs`, `src/color.rs`, `src/sdf.rs`, `src/accel.rs`):** Added `pipeline pathtrace` supporting HDR multi-bounce GI (`max_bounces`), thin-lens bokeh depth of field (`aperture`, `focus_dist`), Halton + Cranley-Patterson QMC sub-pixel sampling, Cook-Torrance GGX + Fresnel-Schlick + clearcoat BRDF, dielectric Snell glass/water refraction + Beer-Lambert volume absorption (including `skip_water` underwater riverbed tracing), procedural 3D FBM bump normals, puddle `wetness`, direct sun + emissive NEE, Rayleigh/Mie sky scattering, volumetric clouds, `god_rays`, and Welford variance adaptive sampling (`--samples N`, `--exposure F`, up to `2,500,000` still pixels / `1920×1080`).
+- **New Photoreal Geometry & DSL Ceilings (`src/dsl.rs`, `src/sdf.rs`, `src/png.rs`):** Added `torus`, `round_cone`, `terrain` (altitude-bounded 4-octave FBM + `snow_height`), and `water_plane` (multi-directional waves + depth refraction), plus `SurfacePattern::{Marble, Wood, Rock, Brick, Sand, Water}`, `MAX_STILL_PIXELS = 2_500_000`, `MAX_STEPS_LIMIT = 384`, `MAX_SAMPLES_LIMIT = 512`, `MAX_BOUNCES_LIMIT = 8`, and `24 MiB` PNG ceiling.
+- **5-Pass Edge-Avoiding À-Trous Denoiser & ACES Filmic Grade (`src/denoise.rs`, `src/post.rs`):** Added a normal-guarded 3×3 firefly suppression pass followed by 5 multi-threaded bilateral À-Trous wavelet passes reusing `PostBuffers::{tight, wide}`, HDR separable bloom, and Narkowicz ACES filmic tone mapping + vignette + grain.
+- **Built-In Seamless Triplanar PBR Material Packs (`src/assets.rs`):** Generated 5 procedural `128×128` tileable PBR material packs (`concrete_rough`, `wood_oak`, `cobble_wet`, `marble_veined`, `brick_aged`) in memory plus sandboxed `materials` `.png` map loading from `assets_bank/manifest.json`.
+- **Canonical 720p HD Showcase Stills (`scenes/v0.9/`, `assets/v0.9/`):** Added `sunset_fjord_still.bscene`, `rainy_neon_alley_still.bscene`, `studio_glass_and_brass_still.bscene`, and `sunlit_atrium_still.bscene` alongside rendered `1280×720` PNG stills (`~56.3–56.5 MB` peak RSS at 720p, `121.2 MB` peak RSS at `1920×1080`) with exact `-t 1 == -t 4` SHA-256 determinism.
+- **Gemini Still Prompting & Studio Integration (`prompts/GEMINI_PROMPT.md`, `tools/gemini_prompt.py`, `src/mcp.rs`, `wasm/`, `tools/studio.html`):** Updated Gemini prompting and `nullcast mcp` syntax guide to default cleanly to `pipeline pathtrace` HD `.png` recipes (`--width 1280 --height 720 --samples`), and wired `pbr_glass_still` live WASM previewing (`tools/nullcast.wasm`, `472 KB`).
+
+### Changed
+- Archived `v0.7`/`v0.8` scenes (`scenes/v0.7/` → `archive/scenes/v0.7/`) and showcase renders (`assets/v0.8/` → `archive/assets/v0.8/`).
+
 ## [0.8.0] — Global Asset Bank, Color 3D SDF, Lossless PNG & Gemini/MCP Prompting (`2026-12-13`)
 
 ### Added

@@ -333,7 +333,7 @@ fn sphere_trace(
 
 /// Tetrahedron 4-tap SDF gradient normal.
 #[inline]
-fn estimate_normal(accel: &SceneAccel, p: Vec3, hit_t: f32, anim: AnimTime) -> Vec3 {
+pub(crate) fn estimate_normal(accel: &SceneAccel, p: Vec3, hit_t: f32, anim: AnimTime) -> Vec3 {
     let e = (0.0012 + 0.0007 * hit_t).min(0.02);
     let k0 = Vec3::new(1.0, -1.0, -1.0);
     let k1 = Vec3::new(-1.0, -1.0, 1.0);
@@ -990,7 +990,7 @@ pub fn render_temporal_frame(
 }
 
 #[inline]
-fn eval_surface_pattern(pat: SurfacePattern, base: Rgb, p: Vec3) -> Rgb {
+pub(crate) fn eval_surface_pattern(pat: SurfacePattern, base: Rgb, p: Vec3) -> Rgb {
     match pat {
         SurfacePattern::Solid => base,
         SurfacePattern::Checker => {
@@ -1018,6 +1018,40 @@ fn eval_surface_pattern(pat: SurfacePattern, base: Rgb, p: Vec3) -> Rgb {
             let r = (p.x * p.x + p.z * p.z).sqrt();
             let w = (r * 4.5 + p.y * 1.2).sin() * 0.5 + 0.5;
             base.scale(0.55 + 0.65 * w)
+        }
+        SurfacePattern::Marble => {
+            let warp = fbm_2d(p.x * 1.4, p.z * 1.4 + p.y * 0.7, 4, 211);
+            let vein = ((p.x * 3.2 + p.z * 2.1 + warp * 5.2).sin() * 0.5 + 0.5).powf(4.0);
+            base.lerp(base.scale(0.35), vein * 0.7)
+        }
+        SurfacePattern::Wood => {
+            let n = fbm_2d(p.x * 2.2, p.z * 0.4 + p.y * 2.2, 3, 419);
+            let r = ((p.x * 6.0 + n * 4.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            base.scale(0.58 + 0.55 * r)
+        }
+        SurfacePattern::Rock => {
+            let n = fbm_2d(p.x * 2.6 + p.y * 1.7, p.z * 2.6 - p.y * 1.3, 4, 733);
+            base.scale(0.48 + 0.85 * n)
+        }
+        SurfacePattern::Brick => {
+            let row = (p.y * 3.0).floor() as i32;
+            let shift = if (row & 1) == 0 { 0.0 } else { 0.5 };
+            let u = (p.x * 1.5 + p.z * 1.5 + shift).fract().abs();
+            let v = (p.y * 3.0).fract().abs();
+            if u < 0.08 || v < 0.12 {
+                base.scale(0.45)
+            } else {
+                let jitter = fbm_2d((p.x + p.z).floor(), row as f32, 2, 97);
+                base.scale(0.85 + 0.30 * jitter)
+            }
+        }
+        SurfacePattern::Sand => {
+            let ripple = (p.x * 7.5 + fbm_2d(p.x * 1.5, p.z * 1.5, 2, 55) * 3.0).sin() * 0.5 + 0.5;
+            base.scale(0.78 + 0.32 * ripple)
+        }
+        SurfacePattern::Water => {
+            let foam = fbm_2d(p.x * 2.8, p.z * 2.8, 3, 881);
+            base.lerp(Rgb::new(0.85, 0.94, 1.0), (foam - 0.72).max(0.0) * 1.8)
         }
     }
 }

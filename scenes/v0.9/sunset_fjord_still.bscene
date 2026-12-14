@@ -1,0 +1,77 @@
+# Engine v0.9.0 — Sunset Mountain Fjord Still (`pipeline pathtrace`, lossless PNG)
+# Render 720p HD still:
+#   ./target/release/nullcast export scenes/v0.9/sunset_fjord_still.bscene -o sunset_fjord.png --width 1280 --height 720 --samples 24
+
+pipeline pathtrace
+
+render {
+    width 1280
+    height 720
+    samples 24
+    max_bounces 4
+    max_steps 180
+    max_dist 140.0
+    aperture 0.010
+    focus_dist 18.0
+    exposure 1.15
+    adaptive_tol 0.016
+    denoise true
+}
+
+atmosphere {
+    bloom_threshold 1.30
+    bloom_strength 0.30
+}
+
+camera {
+    pos 0.0 2.5 15.0
+    target 0.0 2.2 -18.0
+    fov 48
+}
+
+light {
+    dir 0.24 0.24 -0.94
+    color 2.25 1.48 0.96
+    sky_top "#0b2458"
+    sky_horizon "#f2945a"
+    fog_color "#9ab0d0"
+    fog_density 0.006
+    sun_size 0.036
+    cloud_coverage 0.44
+    cloud_density 0.78
+    god_rays 0.16
+    sky_exposure 1.15
+}
+
+terrain {
+    y 0.0
+    height 11.2
+    freq 0.078
+    octaves 4
+    snow_height 1.85
+    seed 42
+    color "#4a5159"
+    pattern rock
+    bump_amp 0.42
+    bump_scale 2.0
+}
+
+capsule {
+    a 0.0 0.9 26.0
+    b 0.0 1.2 -54.0
+    radius 5.2
+    op smooth_subtract 4.2
+}
+
+water_plane {
+    y 0.55
+    wave_amp 0.018
+    wave_freq 1.5
+    seed 88
+    color "#d8f0ff"
+    absorption "#0c4252"
+    roughness 0.030
+    ior 1.333
+    transmission 0.88
+    clearcoat 0.5
+}

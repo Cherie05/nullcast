@@ -1,0 +1,99 @@
+# Engine v0.9.0 — Sunlit Concrete & Marble Colonnade Atrium (`god_rays` + reflecting pool)
+# Render 720p HD still:
+#   ./target/release/nullcast export scenes/v0.9/sunlit_atrium_still.bscene -o atrium.png --width 1280 --height 720 --samples 28
+
+pipeline pathtrace
+
+render {
+    width 1280
+    height 720
+    samples 32
+    max_bounces 5
+    max_steps 180
+    max_dist 110.0
+    aperture 0.014
+    focus_dist 8.5
+    exposure 1.15
+    adaptive_tol 0.015
+    denoise true
+}
+
+atmosphere {
+    bloom_threshold 1.30
+    bloom_strength 0.25
+}
+
+camera {
+    pos 0.0 1.85 9.2
+    target 0.0 1.80 -6.0
+    fov 50
+}
+
+light {
+    dir 0.68 0.44 -0.58
+    color 2.55 1.85 1.18
+    sky_top "#143d78"
+    sky_horizon "#e69f62"
+    fog_color "#c99b76"
+    fog_density 0.014
+    sun_size 0.036
+    cloud_coverage 0.32
+    cloud_density 0.72
+    god_rays 0.85
+    sky_exposure 1.15
+}
+
+plane {
+    y 0.0
+    material "marble_veined"
+    roughness 0.18
+    wetness 0.35
+}
+
+box {
+    pos 0.0 -0.22 0.0
+    size 3.2 0.50 28.0
+    op smooth_subtract 0.05
+}
+
+water_plane {
+    y -0.05
+    wave_amp 0.012
+    wave_freq 2.6
+    seed 313
+    color "#dff4ff"
+    absorption "#164852"
+    roughness 0.024
+    ior 1.333
+    transmission 0.90
+}
+
+cylinder {
+    pos 2.8 2.8 0.0
+    radius 0.46
+    height 6.0
+    repeat 0.0 0.0 4.4
+    material "concrete_rough"
+}
+cylinder {
+    pos -2.8 2.8 0.0
+    radius 0.46
+    height 6.0
+    repeat 0.0 0.0 4.4
+    material "concrete_rough"
+}
+
+box {
+    pos 0.0 5.6 0.0
+    size 8.2 0.45 1.1
+    repeat 0.0 0.0 3.2
+    material "concrete_rough"
+}
+
+sphere {
+    pos 0.0 1.35 -7.5
+    radius 1.15
+    color "#cfa054"
+    metallic 0.94
+    roughness 0.18
+}

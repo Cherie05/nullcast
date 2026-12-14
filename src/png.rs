@@ -7,8 +7,8 @@ use crate::dsl::validate_output_path;
 use crate::{Error, Result};
 
 pub const MAX_PNG_DIM: u32 = 2048;
-pub const MAX_PNG_PIXELS: u64 = 2_000_000;
-pub const MAX_PNG_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PNG_PIXELS: u64 = 2_500_000;
+pub const MAX_PNG_FILE_BYTES: usize = 24 * 1024 * 1024;
 
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
 const STORED_BLOCK_MAX: usize = 65_535;

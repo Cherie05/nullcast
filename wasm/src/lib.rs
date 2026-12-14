@@ -7,6 +7,7 @@ use nullcast::assets::AssetBank;
 use nullcast::color::Rgb;
 use nullcast::dsl::{parse_scene, PipelineKind, SceneSpec};
 use nullcast::layers::{render_color_frame_with, ColorRenderScratch};
+use nullcast::pathtrace::{render_pathtrace_with, PathtraceScratch};
 use nullcast::render::{render_temporal_frame, TemporalState, TILE_W};
 
 const MAX_WASM_SCENE_BYTES: usize = 256 * 1024;
@@ -16,6 +17,7 @@ struct LoadedScene {
     accel: Option<SceneAccel>,
     temporal: Option<TemporalState>,
     color_scratch: Option<ColorRenderScratch>,
+    pathtrace_scratch: Option<PathtraceScratch>,
     last_frame: Option<u32>,
 }
 
@@ -85,11 +87,18 @@ pub extern "C" fn nc_parse_scene(len: u32) -> i32 {
             Ok(spec) => {
                 let w = spec.render.width;
                 let h = spec.render.height;
-                let (accel, temporal, color_scratch) = match spec.render.pipeline {
-                    PipelineKind::Color => (None, None, Some(ColorRenderScratch::new(w, h))),
+                let (accel, temporal, color_scratch, pathtrace_scratch) = match spec.render.pipeline {
+                    PipelineKind::Color => (None, None, Some(ColorRenderScratch::new(w, h)), None),
+                    PipelineKind::Pathtrace => (
+                        Some(SceneAccel::compile(&spec)),
+                        None,
+                        None,
+                        Some(PathtraceScratch::new(w, h)),
+                    ),
                     PipelineKind::OneBit => (
                         Some(SceneAccel::compile(&spec)),
                         Some(TemporalState::new(w, h)),
+                        None,
                         None,
                     ),
                 };
@@ -100,6 +109,7 @@ pub extern "C" fn nc_parse_scene(len: u32) -> i32 {
                     accel,
                     temporal,
                     color_scratch,
+                    pathtrace_scratch,
                     last_frame: None,
                 });
                 eng.error_buf.clear();
@@ -126,7 +136,34 @@ fn render_loaded_rgba(eng: &mut WasmEngine, frame: u32) -> i32 {
 
     eng.rgba_buf.resize(w * h * 4, 255);
 
-    if loaded.spec.render.pipeline == PipelineKind::Color {
+    if loaded.spec.render.pipeline == PipelineKind::Pathtrace {
+        let accel = loaded
+            .accel
+            .get_or_insert_with(|| SceneAccel::compile(&loaded.spec));
+        let scratch = loaded
+            .pathtrace_scratch
+            .get_or_insert_with(|| PathtraceScratch::new(w as u32, h as u32));
+        let mut preview_spec = loaded.spec.clone();
+        preview_spec.render.samples = preview_spec.render.samples.min(4);
+        render_pathtrace_with(&preview_spec, accel, Some(assets), idx, 1, scratch);
+        for (px_dst, &lin) in eng
+            .rgba_buf
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(scratch.frame.rgb.iter())
+        {
+            let [sr, sg, sb] = Rgb::from_arr(lin).to_srgb_u8();
+            px_dst[0] = sr;
+            px_dst[1] = sg;
+            px_dst[2] = sb;
+            px_dst[3] = 255;
+        }
+        loaded.last_frame = Some(idx);
+        return 1;
+    }
+
+    if loaded.spec.render.pipeline.is_rgb_pipeline() {
         let scratch = loaded
             .color_scratch
             .get_or_insert_with(|| ColorRenderScratch::new(w as u32, h as u32));
@@ -210,7 +247,7 @@ pub extern "C" fn nc_render_rgba_frame(frame: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn nc_pipeline_kind() -> u32 {
     with_engine(|eng| match eng.scene.as_ref() {
-        Some(s) if s.spec.render.pipeline == PipelineKind::Color => 1,
+        Some(s) if s.spec.render.pipeline.is_rgb_pipeline() => 1,
         _ => 0,
     })
 }

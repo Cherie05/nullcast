@@ -10,6 +10,7 @@ pub const MAX_WIDTH: u32 = 2048;
 pub const MIN_HEIGHT: u32 = 1;
 pub const MAX_HEIGHT: u32 = 2048;
 pub const MAX_PIXELS: u64 = 2_000_000;
+pub const MAX_STILL_PIXELS: u64 = 2_500_000;
 pub const MAX_FRAMES: u32 = 18_000;
 pub const MAX_FPS: u32 = 240;
 pub const MAX_PRIMITIVES: usize = 4096;
@@ -17,7 +18,9 @@ pub const MAX_SHOTS: usize = 256;
 pub const MAX_LAYERS: usize = 128;
 pub const MAX_STAMPS: usize = 128;
 pub const MAX_STAMP_DIM: usize = 128;
-pub const MAX_STEPS_LIMIT: u32 = 160;
+pub const MAX_STEPS_LIMIT: u32 = 384;
+pub const MAX_SAMPLES_LIMIT: u32 = 512;
+pub const MAX_BOUNCES_LIMIT: u32 = 8;
 pub const MAX_SCENE_FILE_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,12 +71,55 @@ pub enum CsgOp {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Shape {
-    Sphere { radius: f32 },
-    Box { half_extents: Vec3, round: f32 },
-    Capsule { a: Vec3, b: Vec3, radius: f32 },
-    Cylinder { radius: f32, half_height: f32 },
-    Cone { radius: f32, height: f32 },
-    Plane { normal: Vec3, offset: f32 },
+    Sphere {
+        radius: f32,
+    },
+    Box {
+        half_extents: Vec3,
+        round: f32,
+    },
+    Capsule {
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+    },
+    Cylinder {
+        radius: f32,
+        half_height: f32,
+    },
+    Cone {
+        radius: f32,
+        height: f32,
+    },
+    Plane {
+        normal: Vec3,
+        offset: f32,
+    },
+    Torus {
+        major: f32,
+        minor: f32,
+    },
+    Ellipsoid {
+        radii: Vec3,
+    },
+    RoundCone {
+        r1: f32,
+        r2: f32,
+        height: f32,
+    },
+    Terrain {
+        height: f32,
+        freq: f32,
+        octaves: u32,
+        snow_height: f32,
+        seed: u32,
+    },
+    WaterPlane {
+        y: f32,
+        wave_amp: f32,
+        wave_freq: f32,
+        seed: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,9 +130,15 @@ pub enum SurfacePattern {
     Fbm,
     Grid,
     Rings,
+    Marble,
+    Wood,
+    Rock,
+    Brick,
+    Sand,
+    Water,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PrimitiveSpec {
     pub shape: Shape,
     pub pos: Vec3,
@@ -98,6 +150,41 @@ pub struct PrimitiveSpec {
     pub emissive: Rgb,
     pub roughness: f32,
     pub pattern: SurfacePattern,
+    pub metallic: f32,
+    pub ior: f32,
+    pub transmission: f32,
+    pub clearcoat: f32,
+    pub absorption: Rgb,
+    pub bump_amp: f32,
+    pub bump_scale: f32,
+    pub wetness: f32,
+    pub material: Option<String>,
+}
+
+impl Default for PrimitiveSpec {
+    fn default() -> Self {
+        Self {
+            shape: Shape::Sphere { radius: 1.0 },
+            pos: Vec3::ZERO,
+            rot_deg: Vec3::ZERO,
+            op: CsgOp::Union,
+            repeat: Vec3::ZERO,
+            albedo: 1.0,
+            color: Rgb::WHITE,
+            emissive: Rgb::BLACK,
+            roughness: 0.45,
+            pattern: SurfacePattern::Solid,
+            metallic: 0.0,
+            ior: 1.5,
+            transmission: 0.0,
+            clearcoat: 0.0,
+            absorption: Rgb::new(0.08, 0.04, 0.02),
+            bump_amp: 0.0,
+            bump_scale: 4.0,
+            wetness: 0.0,
+            material: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,6 +192,14 @@ pub enum PipelineKind {
     #[default]
     OneBit,
     Color,
+    Pathtrace,
+}
+
+impl PipelineKind {
+    #[inline]
+    pub fn is_rgb_pipeline(self) -> bool {
+        matches!(self, Self::Color | Self::Pathtrace)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -525,6 +620,13 @@ pub struct RenderConfig {
     pub max_steps: u32,
     pub max_dist: f32,
     pub reproject: bool,
+    pub samples: u32,
+    pub max_bounces: u32,
+    pub aperture: f32,
+    pub focus_dist: f32,
+    pub exposure: f32,
+    pub adaptive_tol: f32,
+    pub denoise: bool,
 }
 
 impl Default for RenderConfig {
@@ -541,6 +643,13 @@ impl Default for RenderConfig {
             max_steps: 96,
             max_dist: 72.0,
             reproject: true,
+            samples: 24,
+            max_bounces: 4,
+            aperture: 0.0,
+            focus_dist: 6.0,
+            exposure: 1.0,
+            adaptive_tol: 0.015,
+            denoise: true,
         }
     }
 }
@@ -585,6 +694,11 @@ pub struct LightConfig {
     pub sky_top: Rgb,
     pub sky_horizon: Rgb,
     pub fog_color: Rgb,
+    pub sun_size: f32,
+    pub cloud_coverage: f32,
+    pub cloud_density: f32,
+    pub god_rays: f32,
+    pub sky_exposure: f32,
 }
 
 impl Default for LightConfig {
@@ -601,6 +715,11 @@ impl Default for LightConfig {
             sky_top: Rgb::new(0.03, 0.06, 0.16),
             sky_horizon: Rgb::new(0.22, 0.34, 0.52),
             fog_color: Rgb::new(0.14, 0.20, 0.30),
+            sun_size: 0.035,
+            cloud_coverage: 0.0,
+            cloud_density: 0.65,
+            god_rays: 0.0,
+            sky_exposure: 1.0,
         }
     }
 }
@@ -675,6 +794,12 @@ impl SceneSpec {
         if let Some(reproj) = overrides.reproject {
             self.render.reproject = reproj;
         }
+        if let Some(samples) = overrides.samples {
+            self.render.samples = samples;
+        }
+        if let Some(exposure) = overrides.exposure {
+            self.render.exposure = exposure;
+        }
         self.validate()
     }
 
@@ -701,26 +826,30 @@ impl SceneSpec {
                     )));
                 }
             }
-            PipelineKind::Color => {
+            PipelineKind::Color | PipelineKind::Pathtrace => {
                 if r.width < 16 || r.width > MAX_WIDTH || !r.width.is_multiple_of(2) {
                     return Err(Error::Validation(format!(
-                        "color width {} must be even and in [16..={}]",
+                        "rgb width {} must be even and in [16..={}]",
                         r.width, MAX_WIDTH
                     )));
                 }
                 if r.height < 16 || r.height > MAX_HEIGHT || !r.height.is_multiple_of(2) {
                     return Err(Error::Validation(format!(
-                        "color height {} must be even and in [16..={}]",
+                        "rgb height {} must be even and in [16..={}]",
                         r.height, MAX_HEIGHT
                     )));
                 }
             }
         }
+        let pixel_cap = match r.pipeline {
+            PipelineKind::Pathtrace => MAX_STILL_PIXELS,
+            PipelineKind::OneBit | PipelineKind::Color => MAX_PIXELS,
+        };
         let pixels = (r.width as u64) * (r.height as u64);
-        if pixels > MAX_PIXELS {
+        if pixels > pixel_cap {
             return Err(Error::Validation(format!(
                 "pixel count {} exceeds hard cap {}",
-                pixels, MAX_PIXELS
+                pixels, pixel_cap
             )));
         }
         if r.fps == 0 || r.fps > MAX_FPS {
@@ -761,6 +890,31 @@ impl SceneSpec {
                 r.max_dist
             )));
         }
+        if r.samples == 0 || r.samples > MAX_SAMPLES_LIMIT {
+            return Err(Error::Validation(format!(
+                "samples {} out of allowed range [1..={}]",
+                r.samples, MAX_SAMPLES_LIMIT
+            )));
+        }
+        if r.max_bounces == 0 || r.max_bounces > MAX_BOUNCES_LIMIT {
+            return Err(Error::Validation(format!(
+                "max_bounces {} out of allowed range [1..={}]",
+                r.max_bounces, MAX_BOUNCES_LIMIT
+            )));
+        }
+        if !r.aperture.is_finite()
+            || !(0.0..=1.5).contains(&r.aperture)
+            || !r.focus_dist.is_finite()
+            || r.focus_dist <= 0.05
+            || !r.exposure.is_finite()
+            || !(0.01..=20.0).contains(&r.exposure)
+            || !r.adaptive_tol.is_finite()
+            || !(0.0..=0.5).contains(&r.adaptive_tol)
+        {
+            return Err(Error::Validation(
+                "render optical/pathtrace parameters invalid".into(),
+            ));
+        }
 
         validate_camera(&self.camera)?;
 
@@ -779,6 +933,16 @@ impl SceneSpec {
             || !color_finite(l.sky_top)
             || !color_finite(l.sky_horizon)
             || !color_finite(l.fog_color)
+            || !l.sun_size.is_finite()
+            || !(0.002..=0.5).contains(&l.sun_size)
+            || !l.cloud_coverage.is_finite()
+            || !(0.0..=1.0).contains(&l.cloud_coverage)
+            || !l.cloud_density.is_finite()
+            || !(0.0..=4.0).contains(&l.cloud_density)
+            || !l.god_rays.is_finite()
+            || !(0.0..=2.0).contains(&l.god_rays)
+            || !l.sky_exposure.is_finite()
+            || !(0.05..=8.0).contains(&l.sky_exposure)
         {
             return Err(Error::Validation("light configuration invalid".into()));
         }
@@ -1089,10 +1253,28 @@ fn validate_primitive(idx: usize, p: &PrimitiveSpec) -> Result<()> {
         || !color_finite(p.emissive)
         || !p.roughness.is_finite()
         || !(0.02..=1.0).contains(&p.roughness)
+        || !p.metallic.is_finite()
+        || !(0.0..=1.0).contains(&p.metallic)
+        || !p.ior.is_finite()
+        || !(1.0..=3.0).contains(&p.ior)
+        || !p.transmission.is_finite()
+        || !(0.0..=1.0).contains(&p.transmission)
+        || !p.clearcoat.is_finite()
+        || !(0.0..=1.0).contains(&p.clearcoat)
+        || !color_finite(p.absorption)
+        || !p.bump_amp.is_finite()
+        || !(0.0..=2.0).contains(&p.bump_amp)
+        || !p.bump_scale.is_finite()
+        || !(0.05..=200.0).contains(&p.bump_scale)
+        || !p.wetness.is_finite()
+        || !(0.0..=1.0).contains(&p.wetness)
     {
         return Err(Error::Validation(format!(
-            "primitive #{idx} has invalid transform, repeat, or albedo"
+            "primitive #{idx} has invalid transform, repeat, or material"
         )));
+    }
+    if let Some(mat_ref) = p.material.as_deref() {
+        validate_asset_ref(mat_ref)?;
     }
     match p.op {
         CsgOp::Union | CsgOp::Subtract => {}
@@ -1160,6 +1342,69 @@ fn validate_primitive(idx: usize, p: &PrimitiveSpec) -> Result<()> {
             if !vec3_finite(normal) || normal.length_sq() < 1e-8 || !offset.is_finite() {
                 return Err(Error::Validation(format!(
                     "primitive #{idx} plane normal/offset invalid"
+                )));
+            }
+        }
+        Shape::Torus { major, minor } => {
+            if !major.is_finite() || major <= 0.0 || !minor.is_finite() || minor <= 0.0 {
+                return Err(Error::Validation(format!(
+                    "primitive #{idx} torus radii must be > 0"
+                )));
+            }
+        }
+        Shape::Ellipsoid { radii } => {
+            if !vec3_finite(radii) || radii.x <= 0.0 || radii.y <= 0.0 || radii.z <= 0.0 {
+                return Err(Error::Validation(format!(
+                    "primitive #{idx} ellipsoid radii must be > 0"
+                )));
+            }
+        }
+        Shape::RoundCone { r1, r2, height } => {
+            if !r1.is_finite()
+                || r1 <= 0.0
+                || !r2.is_finite()
+                || r2 <= 0.0
+                || !height.is_finite()
+                || height <= 0.0
+            {
+                return Err(Error::Validation(format!(
+                    "primitive #{idx} round_cone dimensions must be > 0"
+                )));
+            }
+        }
+        Shape::Terrain {
+            height,
+            freq,
+            octaves,
+            snow_height,
+            ..
+        } => {
+            if !height.is_finite()
+                || height <= 0.0
+                || !freq.is_finite()
+                || freq <= 0.0
+                || !(1..=8).contains(&octaves)
+                || !snow_height.is_finite()
+            {
+                return Err(Error::Validation(format!(
+                    "primitive #{idx} terrain dimensions invalid"
+                )));
+            }
+        }
+        Shape::WaterPlane {
+            y,
+            wave_amp,
+            wave_freq,
+            ..
+        } => {
+            if !y.is_finite()
+                || !wave_amp.is_finite()
+                || !(0.0..=2.0).contains(&wave_amp)
+                || !wave_freq.is_finite()
+                || wave_freq <= 0.0
+            {
+                return Err(Error::Validation(format!(
+                    "primitive #{idx} water_plane parameters invalid"
                 )));
             }
         }
@@ -1497,6 +1742,7 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
     let mut seen_biome = false;
     let mut seen_atmosphere = false;
     let mut render_fov_override: Option<f32> = None;
+    let mut render_flags = RenderParseFlags::default();
     let mut camera_fov_set = false;
     let mut raw_shots: Vec<RawShot> = Vec::new();
 
@@ -1561,7 +1807,12 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
                     });
                 }
                 seen_render = true;
-                parse_render_block(&mut cur, &mut spec.render, &mut render_fov_override)?;
+                parse_render_block(
+                    &mut cur,
+                    &mut spec.render,
+                    &mut render_fov_override,
+                    &mut render_flags,
+                )?;
             }
             "atmosphere" => {
                 if seen_atmosphere {
@@ -1608,7 +1859,17 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
                 seen_biome = true;
                 parse_biome_block(&mut cur, &mut spec.biome)?;
             }
-            "sphere" | "box" | "capsule" | "cylinder" | "cone" | "plane" => {
+            "sphere"
+            | "box"
+            | "capsule"
+            | "cylinder"
+            | "cone"
+            | "plane"
+            | "torus"
+            | "ellipsoid"
+            | "round_cone"
+            | "terrain"
+            | "water_plane" => {
                 if spec.primitives.len() >= MAX_PRIMITIVES {
                     return Err(Error::Validation(format!(
                         "primitive count exceeds hard cap {}",
@@ -1633,9 +1894,28 @@ pub fn parse_scene(src: &str) -> Result<SceneSpec> {
         }
     }
 
+    if spec.render.pipeline == PipelineKind::Pathtrace {
+        if !render_flags.w {
+            spec.render.width = 640;
+        }
+        if !render_flags.h {
+            spec.render.height = 360;
+        }
+        if !render_flags.steps {
+            spec.render.max_steps = 180;
+        }
+        if !render_flags.dist {
+            spec.render.max_dist = 140.0;
+        }
+        if !render_flags.duration {
+            spec.render.duration = 1.0 / (spec.render.fps.max(1) as f32);
+        }
+    }
+
     if !spec.explicit_preset
-        && (!spec.layers.is_empty()
-            || (spec.render.pipeline == PipelineKind::Color
+        && (spec.render.pipeline == PipelineKind::Pathtrace
+            || !spec.layers.is_empty()
+            || (spec.render.pipeline.is_rgb_pipeline()
                 && (!spec.primitives.is_empty() || spec.biome.kind != BiomeKind::None)))
     {
         spec.scene_preset = ColorPreset::Custom;
@@ -1764,11 +2044,21 @@ fn parse_pipeline_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<PipelineKind>
     match t.text.as_str() {
         "1bit" | "onebit" => Ok(PipelineKind::OneBit),
         "color" | "rgb" => Ok(PipelineKind::Color),
+        "pathtrace" | "pbr" | "photo" => Ok(PipelineKind::Pathtrace),
         other => Err(Error::Parse {
             line: t.line,
-            message: format!("unknown pipeline '{other}' (expected 1bit|color)"),
+            message: format!("unknown pipeline '{other}' (expected 1bit|color|pathtrace)"),
         }),
     }
+}
+
+#[derive(Default)]
+struct RenderParseFlags {
+    w: bool,
+    h: bool,
+    steps: bool,
+    dist: bool,
+    duration: bool,
 }
 
 fn parse_preset_token(cur: &mut Cursor<'_>, ctx: &str) -> Result<ColorPreset> {
@@ -1841,16 +2131,26 @@ fn parse_render_block(
     cur: &mut Cursor<'_>,
     r: &mut RenderConfig,
     fov_out: &mut Option<f32>,
+    flags: &mut RenderParseFlags,
 ) -> Result<()> {
     loop {
         let tok = cur.next_ident("render field or '}'")?;
         match tok.text.as_str() {
             "}" => return Ok(()),
             "pipeline" => r.pipeline = parse_pipeline_token(cur, "render.pipeline")?,
-            "width" => r.width = cur.next_u32("render.width")?,
-            "height" => r.height = cur.next_u32("render.height")?,
+            "width" => {
+                r.width = cur.next_u32("render.width")?;
+                flags.w = true;
+            }
+            "height" => {
+                r.height = cur.next_u32("render.height")?;
+                flags.h = true;
+            }
             "fps" => r.fps = cur.next_u32("render.fps")?,
-            "duration" => r.duration = cur.next_f32("render.duration")?,
+            "duration" => {
+                r.duration = cur.next_f32("render.duration")?;
+                flags.duration = true;
+            }
             "loop" => r.looping = cur.next_bool("render.loop")?,
             "dither" => {
                 let d = cur.next_ident("render.dither")?;
@@ -1866,10 +2166,23 @@ fn parse_render_block(
                 };
             }
             "hysteresis" => r.hysteresis = cur.next_f32("render.hysteresis")?,
-            "max_steps" => r.max_steps = cur.next_u32("render.max_steps")?,
-            "max_dist" => r.max_dist = cur.next_f32("render.max_dist")?,
+            "max_steps" => {
+                r.max_steps = cur.next_u32("render.max_steps")?;
+                flags.steps = true;
+            }
+            "max_dist" => {
+                r.max_dist = cur.next_f32("render.max_dist")?;
+                flags.dist = true;
+            }
             "reproject" => r.reproject = cur.next_bool("render.reproject")?,
             "fov" => *fov_out = Some(cur.next_f32("render.fov")?),
+            "samples" => r.samples = cur.next_u32("render.samples")?,
+            "max_bounces" => r.max_bounces = cur.next_u32("render.max_bounces")?,
+            "aperture" => r.aperture = cur.next_f32("render.aperture")?,
+            "focus_dist" => r.focus_dist = cur.next_f32("render.focus_dist")?,
+            "exposure" => r.exposure = cur.next_f32("render.exposure")?,
+            "adaptive_tol" => r.adaptive_tol = cur.next_f32("render.adaptive_tol")?,
+            "denoise" => r.denoise = cur.next_bool("render.denoise")?,
             other => {
                 return Err(Error::Parse {
                     line: tok.line,
@@ -1934,6 +2247,11 @@ fn parse_light_block(cur: &mut Cursor<'_>, l: &mut LightConfig) -> Result<()> {
             "sky_top" => l.sky_top = cur.next_color("light.sky_top")?,
             "sky_horizon" => l.sky_horizon = cur.next_color("light.sky_horizon")?,
             "fog_color" => l.fog_color = cur.next_color("light.fog_color")?,
+            "sun_size" => l.sun_size = cur.next_f32("light.sun_size")?,
+            "cloud_coverage" => l.cloud_coverage = cur.next_f32("light.cloud_coverage")?,
+            "cloud_density" => l.cloud_density = cur.next_f32("light.cloud_density")?,
+            "god_rays" => l.god_rays = cur.next_f32("light.god_rays")?,
+            "sky_exposure" => l.sky_exposure = cur.next_f32("light.sky_exposure")?,
             other => {
                 return Err(Error::Parse {
                     line: tok.line,
@@ -1994,16 +2312,33 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
     let mut emissive = Rgb::BLACK;
     let mut roughness = 0.45f32;
     let mut pattern = SurfacePattern::Solid;
+    let mut metallic = 0.0f32;
+    let mut ior = 1.5f32;
+    let mut transmission = 0.0f32;
+    let mut clearcoat = 0.0f32;
+    let mut absorption = Rgb::new(0.08, 0.04, 0.02);
+    let mut bump_amp = 0.0f32;
+    let mut bump_scale = 4.0f32;
+    let mut wetness = 0.0f32;
+    let mut material: Option<String> = None;
 
     let mut radius = 1.0f32;
+    let mut minor_radius = 0.35f32;
+    let mut r2 = 0.25f32;
     let mut half_extents = Vec3::splat(0.5);
     let mut round = 0.0f32;
-    let mut height = 2.0f32;
+    let mut height = if kind == "terrain" { 6.0 } else { 2.0 };
     let mut cap_a: Option<Vec3> = None;
     let mut cap_b: Option<Vec3> = None;
     let mut plane_normal = Vec3::Y;
     let mut plane_offset: Option<f32> = None;
     let mut plane_y: Option<f32> = None;
+    let mut terrain_freq = 0.08f32;
+    let mut terrain_octaves = 5u32;
+    let mut snow_height = 3.5f32;
+    let mut terrain_seed = 1337u32;
+    let mut wave_amp = 0.06f32;
+    let mut wave_freq = 1.6f32;
 
     loop {
         let tok = cur.next_ident("primitive field or '}'")?;
@@ -2019,6 +2354,15 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
             "color" => color = Some(cur.next_color("primitive.color")?),
             "emissive" => emissive = cur.next_color("primitive.emissive")?,
             "roughness" => roughness = cur.next_f32("primitive.roughness")?,
+            "metallic" => metallic = cur.next_f32("primitive.metallic")?,
+            "ior" => ior = cur.next_f32("primitive.ior")?,
+            "transmission" => transmission = cur.next_f32("primitive.transmission")?,
+            "clearcoat" => clearcoat = cur.next_f32("primitive.clearcoat")?,
+            "absorption" => absorption = cur.next_color("primitive.absorption")?,
+            "bump_amp" => bump_amp = cur.next_f32("primitive.bump_amp")?,
+            "bump_scale" => bump_scale = cur.next_f32("primitive.bump_scale")?,
+            "wetness" => wetness = cur.next_f32("primitive.wetness")?,
+            "material" => material = Some(cur.next_ident("primitive.material")?.text.clone()),
             "pattern" => {
                 let pt = cur.next_ident("primitive.pattern")?;
                 pattern = match pt.text.as_str() {
@@ -2027,11 +2371,17 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
                     "fbm" => SurfacePattern::Fbm,
                     "grid" => SurfacePattern::Grid,
                     "rings" => SurfacePattern::Rings,
+                    "marble" => SurfacePattern::Marble,
+                    "wood" => SurfacePattern::Wood,
+                    "rock" => SurfacePattern::Rock,
+                    "brick" => SurfacePattern::Brick,
+                    "sand" => SurfacePattern::Sand,
+                    "water" => SurfacePattern::Water,
                     other => {
                         return Err(Error::Parse {
                             line: pt.line,
                             message: format!(
-                                "unknown pattern '{other}' (expected solid|checker|fbm|grid|rings)"
+                                "unknown pattern '{other}' (expected solid|checker|fbm|grid|rings|marble|wood|rock|brick|sand|water)"
                             ),
                         });
                     }
@@ -2056,11 +2406,17 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
                     }
                 };
             }
-            "radius" if kind != "plane" && kind != "box" => {
+            "radius" | "major" if kind != "plane" && kind != "box" && kind != "ellipsoid" => {
                 radius = cur.next_f32("primitive.radius")?;
             }
-            "size" if kind == "box" => {
-                let full = cur.next_vec3("box.size")?;
+            "minor" | "tube_radius" if kind == "torus" => {
+                minor_radius = cur.next_f32("torus.minor")?;
+            }
+            "r1" if kind == "round_cone" => radius = cur.next_f32("round_cone.r1")?,
+            "r2" if kind == "round_cone" => r2 = cur.next_f32("round_cone.r2")?,
+            "radii" if kind == "ellipsoid" => half_extents = cur.next_vec3("ellipsoid.radii")?,
+            "size" if kind == "box" || kind == "ellipsoid" => {
+                let full = cur.next_vec3("shape.size")?;
                 half_extents = full.scale(0.5);
             }
             "half_size" if kind == "box" => {
@@ -2069,8 +2425,26 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
             "round" if kind == "box" => {
                 round = cur.next_f32("box.round")?;
             }
-            "height" if kind == "capsule" || kind == "cylinder" || kind == "cone" => {
+            "height"
+                if kind == "capsule"
+                    || kind == "cylinder"
+                    || kind == "cone"
+                    || kind == "round_cone"
+                    || kind == "terrain" =>
+            {
                 height = cur.next_f32("primitive.height")?;
+            }
+            "freq" if kind == "terrain" => terrain_freq = cur.next_f32("terrain.freq")?,
+            "octaves" if kind == "terrain" => terrain_octaves = cur.next_u32("terrain.octaves")?,
+            "snow_height" if kind == "terrain" => snow_height = cur.next_f32("terrain.snow_height")?,
+            "seed" if kind == "terrain" || kind == "water_plane" => {
+                terrain_seed = cur.next_u32("primitive.seed")?;
+            }
+            "wave_amp" if kind == "water_plane" => {
+                wave_amp = cur.next_f32("water_plane.wave_amp")?;
+            }
+            "wave_freq" if kind == "water_plane" => {
+                wave_freq = cur.next_f32("water_plane.wave_freq")?;
             }
             "a" if kind == "capsule" => {
                 cap_a = Some(cur.next_vec3("capsule.a")?);
@@ -2090,8 +2464,8 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
             "offset" if kind == "plane" => {
                 plane_offset = Some(cur.next_f32("plane.offset")?);
             }
-            "y" if kind == "plane" => {
-                plane_y = Some(cur.next_f32("plane.y")?);
+            "y" if kind == "plane" || kind == "terrain" || kind == "water_plane" => {
+                plane_y = Some(cur.next_f32("primitive.y")?);
             }
             other => {
                 return Err(Error::Parse {
@@ -2131,6 +2505,36 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
                 offset,
             }
         }
+        "torus" => Shape::Torus {
+            major: radius,
+            minor: minor_radius,
+        },
+        "ellipsoid" => Shape::Ellipsoid {
+            radii: half_extents,
+        },
+        "round_cone" => Shape::RoundCone {
+            r1: radius,
+            r2,
+            height,
+        },
+        "terrain" => {
+            if let Some(y) = plane_y {
+                pos.y = y;
+            }
+            Shape::Terrain {
+                height,
+                freq: terrain_freq,
+                octaves: terrain_octaves,
+                snow_height,
+                seed: terrain_seed,
+            }
+        }
+        "water_plane" => Shape::WaterPlane {
+            y: plane_y.unwrap_or(pos.y),
+            wave_amp,
+            wave_freq,
+            seed: terrain_seed,
+        },
         _ => unreachable!(),
     };
 
@@ -2156,6 +2560,15 @@ fn parse_primitive_block(kind: &str, cur: &mut Cursor<'_>) -> Result<PrimitiveSp
         emissive,
         roughness,
         pattern,
+        metallic,
+        ior,
+        transmission,
+        clearcoat,
+        absorption,
+        bump_amp,
+        bump_scale,
+        wetness,
+        material,
     })
 }
 
@@ -2646,6 +3059,7 @@ mod tests {
             loop_flag: Some(false),
             reproject: None,
             threads: Some(2),
+            ..Default::default()
         })
         .expect("valid override");
         assert_eq!(spec.render.width, 256);
@@ -2662,11 +3076,11 @@ mod tests {
                 ..Default::default()
             })
             .is_err());
-        // Pixel cap > 2_000_000 (2048 * 1024 = 2_097_152)
+        // Pixel cap > 2_500_000 (2048 * 1536 = 3_145_728)
         assert!(spec
             .apply_overrides(&CliOverrides {
                 width: Some(2048),
-                height: Some(1024),
+                height: Some(1536),
                 ..Default::default()
             })
             .is_err());
@@ -2688,7 +3102,7 @@ mod tests {
             "unknown_block { }",
             "render { width NaN }",
             "render { duration inf }",
-            "render { max_steps 161 }",
+            "render { max_steps 385 }",
             "render { width 4096 height 64 }",
             "render { fps 0 }",
             "render { hysteresis -0.1 }",
@@ -2770,9 +3184,13 @@ mod tests {
             "archive/scenes/v0.5/lakeside_seasons_24s.bscene",
             "archive/scenes/v0.5/weather_waterfall_20s.bscene",
             "archive/scenes/v0.5/christmas_tree_12s.bscene",
-            "scenes/v0.7/cyberpunk_alley_4s.bscene",
-            "scenes/v0.7/cozy_village_6s.bscene",
-            "scenes/v0.7/neon_3d_orbit_6s.bscene",
+            "archive/scenes/v0.7/cyberpunk_alley_4s.bscene",
+            "archive/scenes/v0.7/cozy_village_6s.bscene",
+            "archive/scenes/v0.7/neon_3d_orbit_6s.bscene",
+            "scenes/v0.9/sunset_fjord_still.bscene",
+            "scenes/v0.9/rainy_neon_alley_still.bscene",
+            "scenes/v0.9/studio_glass_and_brass_still.bscene",
+            "scenes/v0.9/sunlit_atrium_still.bscene",
         ] {
             let spec = load_scene_file(Path::new(name)).expect(name);
             assert!(spec.frame_count() >= 1);
@@ -2860,6 +3278,51 @@ mod tests {
                layer sprite { asset "../secret.ppm" }"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn parses_pathtrace_pipeline_fullhd_optical_and_pbr_primitives() {
+        let src = r##"
+            pipeline pathtrace
+            render {
+                width 1920
+                height 1080
+                samples 32
+                max_bounces 5
+                aperture 0.04
+                focus_dist 7.5
+                exposure 1.15
+                adaptive_tol 0.01
+                denoise true
+            }
+            camera { pos 0 3.2 8.5 target 0 1.0 0 fov 48 }
+            light {
+                dir 0.45 0.35 -0.82
+                sun_size 0.04
+                cloud_coverage 0.45
+                cloud_density 0.8
+                god_rays 0.5
+                sky_exposure 1.2
+            }
+            terrain { y 0 height 5.5 freq 0.06 octaves 5 snow_height 3.2 seed 99 color "#4a5568" pattern rock bump_amp 0.35 }
+            water_plane { y 0.6 wave_amp 0.05 wave_freq 1.8 ior 1.333 transmission 0.85 roughness 0.04 color "#d8f2ff" }
+            torus { pos -1.5 1.8 0 major 0.9 minor 0.25 metallic 0.95 roughness 0.12 color "#d4af37" }
+            ellipsoid { pos 1.5 1.6 0 radii 0.8 1.2 0.6 transmission 0.92 ior 1.52 absorption "#0a3028" }
+            round_cone { pos 0 1.4 -2 r1 0.5 r2 0.2 height 1.4 material "marble_veined" clearcoat 0.5 wetness 0.4 }
+        "##;
+        let spec = parse_scene(src).expect("parse 1080p pathtrace scene");
+        assert_eq!(spec.render.pipeline, PipelineKind::Pathtrace);
+        assert_eq!(spec.render.width, 1920);
+        assert_eq!(spec.render.height, 1080);
+        assert_eq!(spec.render.samples, 32);
+        assert_eq!(spec.render.max_bounces, 5);
+        assert_eq!(spec.primitives.len(), 5);
+        assert_eq!(spec.primitives[4].material.as_deref(), Some("marble_veined"));
+
+        // Reject out-of-range optics and traversal inside material names.
+        assert!(parse_scene("pipeline pathtrace render { samples 0 }").is_err());
+        assert!(parse_scene("pipeline pathtrace sphere { ior 0.5 }").is_err());
+        assert!(parse_scene(r#"pipeline pathtrace sphere { material "../bad.png" }"#).is_err());
     }
 }
 
